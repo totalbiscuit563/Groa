@@ -145,7 +145,21 @@ async function main() {
     ...(await collectFiles(path.join(rootDir, 'assets'), 'assets')),
   ];
 
-  const resourceArgs = assetFiles.map((a) => `/resource:${a.full},${a.rel}`);
+  const wvDir = path.join(desktopDir, 'webview2');
+  const wvCore = path.join(wvDir, 'Microsoft.Web.WebView2.Core.dll');
+  const wvWinForms = path.join(wvDir, 'Microsoft.Web.WebView2.WinForms.dll');
+  const wvLoader = path.join(wvDir, 'WebView2Loader.dll');
+
+  const binResourceArgs = [
+    `/resource:${wvCore},__bin/Microsoft.Web.WebView2.Core.dll`,
+    `/resource:${wvWinForms},__bin/Microsoft.Web.WebView2.WinForms.dll`,
+    `/resource:${wvLoader},__bin/WebView2Loader.dll`,
+  ];
+
+  const resourceArgs = [
+    ...binResourceArgs,
+    ...assetFiles.map((a) => `/resource:${a.full},${a.rel}`),
+  ];
   const outExe = path.join(distDir, 'Groa.exe');
   const csFile = path.join(desktopDir, 'GroaHost.cs');
   const csc = findCscExe();
@@ -153,11 +167,16 @@ async function main() {
   const args = [
     '/nologo',
     '/target:winexe',
+    '/platform:x64',
     '/optimize+',
     `/win32icon:${icoPath}`,
     `/out:${outExe}`,
     '/reference:System.dll',
+    '/reference:System.Drawing.dll',
+    '/reference:System.Web.Extensions.dll',
     '/reference:System.Windows.Forms.dll',
+    `/reference:${wvCore}`,
+    `/reference:${wvWinForms}`,
     ...resourceArgs,
     csFile,
   ];

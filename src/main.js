@@ -1,9 +1,13 @@
 import { AudioEngine } from './audio/audio-engine.js';
 import { SessionStore } from './state/session-store.js';
+import { AutoSaveManager } from './state/autosave-manager.js';
 import { WaveformView } from './waveform/waveform-view.js';
 import { VideoStage } from './ui/video-stage.js';
 import { DragLayoutManager } from './ui/drag-layout.js';
 import { VibeArtController } from './ui/vibe-art.js';
+import { AsciiSheetController } from './ui/ascii-sheet.js';
+import { AsciiAngelController } from './ui/ascii-angel.js';
+import { EqView } from './ui/eq-view.js';
 import { createSereneSampleBuffer } from './utils/demo-generator.js';
 import { formatTime, formatTranspositionLabel, isVideoFile } from './utils/format.js';
 
@@ -14,7 +18,6 @@ const store = new SessionStore();
 const els = {
   dropVeil: document.getElementById('dropVeil'),
   fileInput: document.getElementById('fileInput'),
-  importInput: document.getElementById('importInput'),
   openFileBtn: document.getElementById('openFileBtn'),
   demoBtn: document.getElementById('demoBtn'),
   portalRail: document.getElementById('portalRail'),
@@ -23,6 +26,15 @@ const els = {
   resetLayoutBtn: document.getElementById('resetLayoutBtn'),
   exportBtn: document.getElementById('exportBtn'),
   importBtn: document.getElementById('importBtn'),
+  chooseSaveDirBtn: document.getElementById('chooseSaveDirBtn'),
+  autoSaveStatus: document.getElementById('autoSaveStatus'),
+  pageCrumbLabel: document.getElementById('pageCrumbLabel'),
+  sessionsModal: document.getElementById('sessionsModal'),
+  sessionsFolderLabel: document.getElementById('sessionsFolderLabel'),
+  sessionsEmpty: document.getElementById('sessionsEmpty'),
+  sessionsList: document.getElementById('sessionsList'),
+  changeFolderFromModalBtn: document.getElementById('changeFolderFromModalBtn'),
+  closeSessionsBtn: document.getElementById('closeSessionsBtn'),
   themeToggleBtn: document.getElementById('themeToggleBtn'),
   themeIcon: document.getElementById('themeIcon'),
   themeLabel: document.getElementById('themeLabel'),
@@ -31,9 +43,10 @@ const els = {
   closeShortcutsBtn: document.getElementById('closeShortcutsBtn'),
 
   welcomeView: document.getElementById('welcomeView'),
+  welcomeAsciiCanvas: document.getElementById('welcomeAsciiCanvas'),
   welcomeOpenBtn: document.getElementById('welcomeOpenBtn'),
-  welcomeDemoBtn: document.getElementById('welcomeDemoBtn'),
   studioView: document.getElementById('studioView'),
+  studioAngelCanvas: document.getElementById('studioAngelCanvas'),
   studioGrid: document.getElementById('studioGrid'),
 
   trackPill: document.getElementById('trackPill'),
@@ -43,6 +56,7 @@ const els = {
   videoStage: document.getElementById('videoStage'),
   videoEl: document.getElementById('videoEl'),
   videoSyncBadge: document.getElementById('videoSyncBadge'),
+  videoPopoutBtn: document.getElementById('videoPopoutBtn'),
 
   waveformCanvas: document.getElementById('waveformCanvas'),
   overviewCanvas: document.getElementById('overviewCanvas'),
@@ -74,6 +88,7 @@ const els = {
   tempoReadout: document.getElementById('tempoReadout'),
   tempoPct: document.getElementById('tempoPct'),
   tempoSlider: document.getElementById('tempoSlider'),
+  tempoHashes: document.getElementById('tempoHashes'),
   tempoDownBtn: document.getElementById('tempoDownBtn'),
   tempoUpBtn: document.getElementById('tempoUpBtn'),
   resetTempoBtn: document.getElementById('resetTempoBtn'),
@@ -92,6 +107,11 @@ const els = {
   markerCountBadge: document.getElementById('markerCountBadge'),
   markersEmpty: document.getElementById('markersEmpty'),
   markersList: document.getElementById('markersList'),
+  eqCanvas: document.getElementById('eqCanvas'),
+  eqToggleBtn: document.getElementById('eqToggleBtn'),
+  eqResetBtn: document.getElementById('eqResetBtn'),
+  eqQSlider: document.getElementById('eqQSlider'),
+  eqReadout: document.getElementById('eqReadout'),
   wireframeCanvas: document.getElementById('wireframeCanvas'),
   halftoneEyeCanvas: document.getElementById('halftoneEyeCanvas'),
   toast: document.getElementById('toast'),
@@ -103,18 +123,50 @@ const dragLayout = new DragLayoutManager({
   resetBtn: els.resetLayoutBtn,
   onLayoutChange: () => {
     waveformView.render();
+    eqView?.resize();
+    eqView?.render();
   },
 });
+
+if (els.tempoHashes) {
+  for (let pct = 30; pct <= 200; pct += 10) {
+    const tick = document.createElement('span');
+    tick.className = 'tempo-hash';
+    if (pct >= 50 && pct <= 110) tick.classList.add('is-core');
+    if (pct === 100) tick.classList.add('is-unity');
+    const ratio = (pct / 100 - 0.25) / 1.75;
+    tick.style.left = `calc(6px + (100% - 12px) * ${ratio.toFixed(6)})`;
+    els.tempoHashes.appendChild(tick);
+  }
+}
 
 const vibeArt = new VibeArtController({
   wireframeCanvas: els.wireframeCanvas,
   halftoneCanvas: els.halftoneEyeCanvas,
+  getAudioTelemetry: () => audioEngine.getAudioTelemetry(),
+});
+
+const asciiSheet = new AsciiSheetController(els.welcomeAsciiCanvas);
+const asciiAngel = new AsciiAngelController(els.studioAngelCanvas);
+
+let selectedEqBand = 1;
+const eqView = new EqView({
+  canvas: els.eqCanvas,
+  onBandChange: (index, patch) => {
+    selectedEqBand = index;
+    store.setEqBand(index, patch);
+  },
+  onSelectBand: (index) => {
+    selectedEqBand = index;
+    renderEqUI();
+  },
 });
 
 const videoStage = new VideoStage({
   container: els.videoStage,
   video: els.videoEl,
   syncBadge: els.videoSyncBadge,
+  popoutBtn: els.videoPopoutBtn,
 });
 
 const waveformView = new WaveformView({
@@ -151,13 +203,57 @@ function showToast(text) {
   }, 2400);
 }
 
+function updateAutoSaveUI(status) {
+  if (!els.autoSaveStatus) return;
+  const folder = status?.folderName;
+  if (!folder) {
+    els.autoSaveStatus.textContent = 'Off';
+    els.autoSaveStatus.dataset.state = 'off';
+    return;
+  }
+  if (status.permission === 'prompt') {
+    els.autoSaveStatus.textContent = `${folder} (click)`;
+    els.autoSaveStatus.dataset.state = 'perm';
+    return;
+  }
+  if (status.lastSavedTimeStr) {
+    els.autoSaveStatus.textContent = `${folder} · ${status.lastSavedTimeStr}`;
+    els.autoSaveStatus.dataset.state = status.pendingSave ? 'pending' : 'saved';
+    return;
+  }
+  els.autoSaveStatus.textContent = status.pendingSave ? `${folder} · queued` : folder;
+  els.autoSaveStatus.dataset.state = status.pendingSave ? 'pending' : 'ready';
+}
+
+let pendingSessionJson = null;
+let currentMediaFile = null;
+
+const autoSave = new AutoSaveManager({
+  getSessionJson: () => store.exportJSON(),
+  getTrackName: () => store.state.fileName,
+  getTrackKey: () => store.state.trackKey,
+  getMediaFile: () => currentMediaFile,
+  hasTrack: () => store.state.duration > 0,
+  isPlaying: () => audioEngine.playing,
+  intervalMs: 120000,
+  onStatusChange: updateAutoSaveUI,
+});
+autoSave.init();
+
 // --- Media Loading ---
 async function handleMediaFile(file) {
   if (!file) return;
   try {
+    if (audioEngine.playing) {
+      audioEngine.pause();
+      videoStage.pause(audioEngine.getCurrentTime());
+      updatePlayButtonUI();
+    }
+
     showToast(`Decoding ${file.name}…`);
     const isVideo = isVideoFile(file);
     const decoded = await audioEngine.decodeFile(file);
+    currentMediaFile = file;
 
     if (isVideo) {
       videoStage.loadFile(file);
@@ -175,6 +271,22 @@ async function handleMediaFile(file) {
       isDemo: false,
     });
 
+    autoSave.cacheMediaFile(store.state.trackKey, file).catch(() => {});
+
+    try {
+      if (pendingSessionJson) {
+        store.importJSON(pendingSessionJson);
+        pendingSessionJson = null;
+      } else {
+        const savedJson = await autoSave.tryReadTrackSession(file.name);
+        if (savedJson && store.state.markers.length === 0) {
+          store.importJSON(savedJson);
+        }
+      }
+    } catch {
+      pendingSessionJson = null;
+    }
+
     activateStudioWithTrack(decoded);
     showToast(isVideo ? 'Video & waveform synchronized' : 'Audio ready for transcription');
   } catch (err) {
@@ -185,9 +297,16 @@ async function handleMediaFile(file) {
 
 async function loadDemoSample() {
   try {
+    if (audioEngine.playing) {
+      audioEngine.pause();
+      videoStage.pause(audioEngine.getCurrentTime());
+      updatePlayButtonUI();
+    }
+
     await audioEngine.ensureInitialized();
     const { audioBuffer, suggestedMarkers } = createSereneSampleBuffer(audioEngine.ctx);
     const decoded = audioEngine.loadAudioBuffer(audioBuffer);
+    currentMediaFile = null;
     videoStage.clear();
 
     store.loadTrack({
@@ -201,6 +320,13 @@ async function loadDemoSample() {
       initialMarkers: suggestedMarkers,
     });
 
+    if (pendingSessionJson) {
+      try {
+        store.importJSON(pendingSessionJson);
+      } catch {}
+      pendingSessionJson = null;
+    }
+
     activateStudioWithTrack(decoded);
     showToast('Loaded serene sample — press Space to listen');
   } catch (err) {
@@ -211,12 +337,16 @@ async function loadDemoSample() {
 
 function activateStudioWithTrack(decoded) {
   els.welcomeView.hidden = true;
+  asciiSheet.setActive(false);
   els.studioView.hidden = false;
+  asciiAngel.setActive(true);
   els.trackPill.hidden = false;
   els.freeDragBtn.hidden = false;
   els.resetLayoutBtn.hidden = false;
   els.exportBtn.hidden = false;
   els.importBtn.hidden = false;
+  if (els.pageCrumbLabel) els.pageCrumbLabel.textContent = 'STUDIO';
+  autoSave.resetForTrack();
   dragLayout.refreshFreeBounds();
 
   const s = store.state;
@@ -274,9 +404,11 @@ function syncAudioEngineFromStore() {
   audioEngine.setTransposition(s.semitones, s.cents);
   audioEngine.setChannelMode(s.channelMode);
   audioEngine.setVolume(s.volume);
+  audioEngine.setEq(s.eqEnabled, s.eqBands);
   audioEngine.setLoop(s.loopEnabled && s.hasLoopSelection, s.loopStart, s.loopEnd);
   videoStage.setTempo(s.tempo);
   vibeArt.setPlayback(audioEngine.playing, s.tempo);
+  asciiAngel.setPlayback(audioEngine.playing);
 }
 
 // --- Playback & Sync ---
@@ -285,6 +417,7 @@ async function togglePlayPause() {
   if (audioEngine.playing) {
     audioEngine.pause();
     videoStage.pause(audioEngine.getCurrentTime());
+    autoSave.onPlaybackPaused();
   } else {
     if (anchorMode) {
       seekTo(anchorTime, { updateAnchor: false });
@@ -293,6 +426,7 @@ async function togglePlayPause() {
     videoStage.play(audioEngine.getCurrentTime(), store.state.tempo);
   }
   vibeArt.setPlayback(audioEngine.playing, store.state.tempo);
+  asciiAngel.setPlayback(audioEngine.playing);
   updatePlayButtonUI();
 }
 
@@ -318,7 +452,9 @@ audioEngine.onLoopWrap = (timeSec) => {
 audioEngine.onEnded = () => {
   videoStage.pause(store.state.duration);
   vibeArt.setPlayback(false, store.state.tempo);
+  asciiAngel.setPlayback(false);
   updatePlayButtonUI();
+  autoSave.onPlaybackPaused();
 };
 
 // 60fps animation loop for silky playhead + video drift check
@@ -329,7 +465,8 @@ function animationLoop() {
       els.currentTimeEl.textContent = formatTime(t);
       waveformView.setPlayhead(t);
       waveformView.render();
-      videoStage.syncTick(t, true, store.state.tempo);
+      const videoTargetSec = Math.max(0, t - audioEngine.getOutputLatencySec());
+      videoStage.syncTick(videoTargetSec, true, store.state.tempo);
     } else {
       videoStage.syncTick(t, false, store.state.tempo);
     }
@@ -377,6 +514,9 @@ els.floatingRenameInput.addEventListener('blur', () => commitFloatingRename(true
 store.subscribe((_state, reason) => {
   syncAudioEngineFromStore();
   renderAllUI(reason);
+  if (['tempo', 'transposition', 'channelMode', 'loop', 'markers', 'eq', 'imported'].includes(reason)) {
+    autoSave.markDirty();
+  }
 });
 
 function updatePlayButtonUI() {
@@ -434,6 +574,38 @@ function renderAllUI() {
   waveformView.render();
 
   renderMarkersList();
+  renderEqUI();
+}
+
+function formatFreqLabel(hz) {
+  return hz >= 1000 ? `${(hz / 1000).toFixed(hz >= 10000 ? 1 : 2).replace(/\.00$/, '')}k` : `${Math.round(hz)}Hz`;
+}
+
+function renderEqUI() {
+  const s = store.state;
+  const band = s.eqBands?.[selectedEqBand] || s.eqBands?.[0];
+  if (els.eqToggleBtn) {
+    els.eqToggleBtn.classList.toggle('active', s.eqEnabled);
+    els.eqToggleBtn.textContent = s.eqEnabled ? 'On' : 'Bypass';
+  }
+  document.querySelectorAll('[data-eq-band]').forEach((btn) => {
+    btn.classList.toggle('active', Number(btn.dataset.eqBand) === selectedEqBand);
+  });
+  if (band) {
+    const sign = band.gain > 0 ? '+' : '';
+    if (els.eqReadout) {
+      els.eqReadout.textContent = `${band.label} · ${formatFreqLabel(band.freq)} · ${sign}${band.gain.toFixed(1)}dB`;
+    }
+    if (els.eqQSlider) {
+      els.eqQSlider.value = String(band.q);
+    }
+  }
+  eqView.setState({
+    enabled: s.eqEnabled,
+    bands: s.eqBands,
+    sampleRate: s.sampleRate,
+    selectedBand: selectedEqBand,
+  });
 }
 
 function renderMarkersList() {
@@ -558,7 +730,6 @@ els.fileInput.addEventListener('change', (e) => {
 });
 
 els.demoBtn.addEventListener('click', loadDemoSample);
-els.welcomeDemoBtn.addEventListener('click', loadDemoSample);
 
 // Drag and drop anywhere on page
 let dragDepth = 0;
@@ -620,8 +791,8 @@ els.zoomLoopBtn.addEventListener('click', () => waveformView.zoomToLoop());
 
 // Tempo
 els.tempoSlider.addEventListener('input', (e) => store.setTempo(Number(e.target.value)));
-els.tempoDownBtn.addEventListener('click', () => store.setTempo(store.state.tempo - 0.05));
-els.tempoUpBtn.addEventListener('click', () => store.setTempo(store.state.tempo + 0.05));
+els.tempoDownBtn.addEventListener('click', () => store.setTempo(store.state.tempo - 0.01));
+els.tempoUpBtn.addEventListener('click', () => store.setTempo(store.state.tempo + 0.01));
 els.resetTempoBtn.addEventListener('click', () => store.setTempo(1.0));
 document.querySelectorAll('[data-tempo]').forEach((btn) => {
   btn.addEventListener('click', () => store.setTempo(Number(btn.dataset.tempo)));
@@ -647,7 +818,20 @@ document.querySelectorAll('[data-channel]').forEach((btn) => {
   btn.addEventListener('click', () => store.setChannelMode(btn.dataset.channel));
 });
 
-// Video layout toggles
+// Parametric EQ controls
+els.eqToggleBtn?.addEventListener('click', () => store.setEqEnabled(!store.state.eqEnabled));
+els.eqResetBtn?.addEventListener('click', () => store.resetEq());
+els.eqQSlider?.addEventListener('input', (e) => {
+  store.setEqBand(selectedEqBand, { q: Number(e.target.value) });
+});
+document.querySelectorAll('[data-eq-band]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    selectedEqBand = Number(btn.dataset.eqBand);
+    renderEqUI();
+  });
+});
+
+// Video layout & Pop Out toggles
 document.querySelectorAll('[data-video-layout]').forEach((btn) => {
   btn.addEventListener('click', () => {
     const mode = btn.dataset.videoLayout;
@@ -658,37 +842,167 @@ document.querySelectorAll('[data-video-layout]').forEach((btn) => {
   });
 });
 
+els.videoPopoutBtn?.addEventListener('click', async () => {
+  const popped = await videoStage.togglePopout();
+  if (popped) {
+    document.querySelectorAll('[data-video-layout]').forEach((b) => {
+      b.classList.toggle('active', false);
+    });
+  } else {
+    document.querySelectorAll('[data-video-layout]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.videoLayout === videoStage.layoutMode);
+    });
+  }
+});
+
 // Markers
 els.addMarkerBtn.addEventListener('click', () => {
   const m = store.addMarker(audioEngine.getCurrentTime());
   if (m) showToast(`Marked "${m.label}"`);
 });
 
-// Export / Import session JSON
-els.exportBtn.addEventListener('click', () => {
-  const json = store.exportJSON();
-  const blob = new Blob([json], { type: 'application/json' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `${store.state.fileName || 'groa-session'}.groa.json`;
-  a.click();
-  URL.revokeObjectURL(url);
-  showToast('Exported markers & loop settings');
-});
-
-els.importBtn.addEventListener('click', () => els.importInput.click());
-els.importInput.addEventListener('change', async (e) => {
-  const file = e.target.files?.[0];
-  if (!file) return;
+// Save / Open sessions in the chosen saves folder
+async function handleLoadSessionFile(fileName) {
   try {
-    const text = await file.text();
-    store.importJSON(text);
-    showToast('Imported session markers & loop');
+    const text = await autoSave.readSessionFile(fileName);
+    const data = JSON.parse(text);
+    els.sessionsModal.hidden = true;
+
+    const isSameTrack =
+      store.state.duration > 0 &&
+      ((data.trackKey && store.state.trackKey === data.trackKey) ||
+        (Boolean(data.isDemo) && store.state.isDemo) ||
+        (!data.trackKey &&
+          store.state.fileName === data.fileName &&
+          Math.abs(store.state.duration - (data.duration || 0)) < 0.25));
+
+    if (isSameTrack) {
+      if (audioEngine.playing) {
+        audioEngine.pause();
+        videoStage.pause(audioEngine.getCurrentTime());
+        vibeArt.setPlayback(false, store.state.tempo);
+        asciiAngel.setPlayback(false);
+        updatePlayButtonUI();
+      }
+      store.importJSON(text);
+      showToast(`Opened ${fileName}`);
+      return;
+    }
+
+    if (data.isDemo || data.fileName === 'Aether Etude in E♭ (Sample)') {
+      pendingSessionJson = text;
+      await loadDemoSample();
+      showToast(`Opened ${fileName}`);
+      return;
+    }
+
+    const linkedMedia = await autoSave.tryLoadLinkedMedia(data);
+    if (linkedMedia) {
+      pendingSessionJson = text;
+      await handleMediaFile(linkedMedia);
+      showToast(`Opened ${fileName}`);
+      return;
+    }
+
+    pendingSessionJson = text;
+    showToast(`Select audio/video for ${data?.fileName || fileName}`);
+    els.fileInput.click();
   } catch {
     showToast('Invalid session JSON file');
   }
-  els.importInput.value = '';
+}
+
+async function openSessionsModal() {
+  try {
+    if (!autoSave.hasDirectory()) {
+      await autoSave.chooseDirectory();
+    }
+    const files = await autoSave.listSessionFiles();
+    els.sessionsFolderLabel.textContent = autoSave.getFolderName();
+    els.sessionsList.innerHTML = '';
+    els.sessionsEmpty.hidden = files.length > 0;
+
+    for (const f of files) {
+      const li = document.createElement('li');
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'session-file-btn';
+
+      const nameSpan = document.createElement('span');
+      nameSpan.className = 'session-file-name';
+      nameSpan.textContent = f.name;
+
+      const metaSpan = document.createElement('span');
+      metaSpan.className = 'session-file-meta';
+      metaSpan.textContent = f.lastModified
+        ? new Date(f.lastModified).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+        : '';
+
+      btn.append(nameSpan, metaSpan);
+      btn.addEventListener('click', () => handleLoadSessionFile(f.name));
+      li.appendChild(btn);
+      els.sessionsList.appendChild(li);
+    }
+
+    els.sessionsModal.hidden = false;
+  } catch (err) {
+    if (err?.name !== 'AbortError') {
+      showToast(err?.message || 'Could not read saves folder');
+    }
+  }
+}
+
+els.exportBtn.addEventListener('click', async () => {
+  try {
+    if (!autoSave.hasDirectory()) {
+      await autoSave.chooseDirectory();
+    }
+    const ok = await autoSave.saveNow({ auto: false });
+    if (ok) {
+      showToast(`Saved to ${autoSave.getFolderName()}`);
+    } else {
+      showToast('Could not save session');
+    }
+  } catch (err) {
+    if (err?.name !== 'AbortError') {
+      showToast(err?.message || 'Could not select folder');
+    }
+  }
+});
+
+els.importBtn.addEventListener('click', openSessionsModal);
+
+els.changeFolderFromModalBtn.addEventListener('click', async () => {
+  try {
+    await autoSave.chooseDirectory();
+    await openSessionsModal();
+  } catch (err) {
+    if (err?.name !== 'AbortError') {
+      showToast(err?.message || 'Could not select folder');
+    }
+  }
+});
+
+els.closeSessionsBtn.addEventListener('click', () => {
+  els.sessionsModal.hidden = true;
+});
+
+els.sessionsModal.addEventListener('click', (e) => {
+  if (e.target === els.sessionsModal) els.sessionsModal.hidden = true;
+});
+
+els.chooseSaveDirBtn?.addEventListener('click', async () => {
+  try {
+    const folderName = await autoSave.chooseDirectory();
+    showToast(`Saves folder: ${folderName}`);
+    if (store.state.duration > 0 && !audioEngine.playing) {
+      await autoSave.saveNow({ auto: false });
+    }
+  } catch (err) {
+    if (err?.name !== 'AbortError') {
+      showToast(err?.message || 'Could not select folder');
+    }
+  }
 });
 
 // Shortcuts modal
@@ -714,6 +1028,10 @@ window.addEventListener('keydown', (e) => {
   }
   if (e.key === 'Escape' && !els.shortcutsModal.hidden) {
     els.shortcutsModal.hidden = true;
+    return;
+  }
+  if (e.key === 'Escape' && !els.sessionsModal.hidden) {
+    els.sessionsModal.hidden = true;
     return;
   }
   if (store.state.duration <= 0) return;

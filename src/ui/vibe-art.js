@@ -22,16 +22,32 @@ export class VibeArtController {
    * @param {object} opts
    * @param {HTMLCanvasElement} opts.wireframeCanvas
    * @param {HTMLCanvasElement} opts.halftoneCanvas
+   * @param {() => (object | null)} [opts.getAudioTelemetry]
    */
-  constructor({ wireframeCanvas, halftoneCanvas }) {
+  constructor({ wireframeCanvas, halftoneCanvas, getAudioTelemetry = null }) {
     this.wireCanvas = wireframeCanvas;
     this.eyeCanvas = halftoneCanvas;
+    this.getAudioTelemetry = getAudioTelemetry;
     this.wireCtx = wireframeCanvas ? wireframeCanvas.getContext('2d') : null;
     this.eyeCtx = halftoneCanvas ? halftoneCanvas.getContext('2d') : null;
 
     this.theme = document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark';
     this.playing = false;
     this.tempo = 1.0;
+
+    // Live audio telemetry envelopes
+    this.cols = 22;
+    this.rows = 15;
+    this.smoothBands = new Float32Array(this.cols);
+    this.waterfall = Array.from({ length: this.rows }, () => new Float32Array(this.cols));
+    this._waterfallAccum = 0;
+    this.smoothBass = 0;
+    this.smoothMid = 0;
+    this.smoothHigh = 0;
+    this.smoothRms = 0;
+    this.smoothCentroid = 0.35;
+    this.smoothCorr = 1;
+    this.latestTelemetry = null;
 
     // Interactive Signal Mesh state
     this.pointer = { x: 0.5, y: 0.5, active: false };
@@ -131,7 +147,46 @@ export class VibeArtController {
   _tick(ts) {
     const dt = Math.min(0.05, (ts - this.lastTs) / 1000);
     this.lastTs = ts;
-    const speed = this.playing ? 1.8 * this.tempo : 0.6;
+
+    const tel = this.playing && this.getAudioTelemetry ? this.getAudioTelemetry() : null;
+    this.latestTelemetry = tel;
+    const attack = Math.min(1, dt * 16);
+    const decay = Math.min(1, dt * 6);
+
+    if (tel) {
+      for (let i = 0; i < this.cols; i++) {
+        const targetVal = tel.bands[i] || 0;
+        const rate = targetVal > this.smoothBands[i] ? attack : decay;
+        this.smoothBands[i] += (targetVal - this.smoothBands[i]) * rate;
+      }
+      this.smoothBass += (tel.bass - this.smoothBass) * attack;
+      this.smoothMid += (tel.mid - this.smoothMid) * attack;
+      this.smoothHigh += (tel.high - this.smoothHigh) * attack;
+      this.smoothRms += (tel.rms - this.smoothRms) * attack;
+      this.smoothCentroid += (tel.centroid - this.smoothCentroid) * decay;
+      this.smoothCorr += (tel.corr - this.smoothCorr) * decay;
+    } else {
+      for (let i = 0; i < this.cols; i++) {
+        this.smoothBands[i] *= Math.max(0, 1 - decay);
+      }
+      this.smoothBass *= Math.max(0, 1 - decay);
+      this.smoothMid *= Math.max(0, 1 - decay);
+      this.smoothHigh *= Math.max(0, 1 - decay);
+      this.smoothRms *= Math.max(0, 1 - decay);
+      this.smoothCorr += (1 - this.smoothCorr) * decay;
+    }
+
+    // Scroll live spectrum waterfall back through Signal Mesh rows (~24 Hz)
+    this._waterfallAccum += dt;
+    if (this._waterfallAccum >= 0.04) {
+      this._waterfallAccum = 0;
+      for (let r = 0; r < this.rows - 1; r++) {
+        this.waterfall[r].set(this.waterfall[r + 1]);
+      }
+      this.waterfall[this.rows - 1].set(this.smoothBands);
+    }
+
+    const speed = (this.playing ? 1.5 * this.tempo + this.smoothRms * 1.4 : 0.6);
     this.phase += dt * speed;
 
     // Advance & prune shockwave ripples
@@ -168,18 +223,25 @@ export class VibeArtController {
 
     ctx.clearRect(0, 0, width, height);
 
-    const cols = 22;
-    const rows = 15;
+    const cols = this.cols;
+    const rows = this.rows;
     const cx = this.pointer.active ? (this.pointer.x - 0.5) * 2.0 : Math.sin(this.phase * 0.45) * 0.28;
     const cy = this.pointer.active ? (this.pointer.y - 0.5) * 1.4 : Math.cos(this.phase * 0.35) * 0.2;
     const mode = this.meshModeIdx;
+
+    // Uniform aspect scale so mesh stays crisp and never stretches in tall or wide panes
+    const meshScale = Math.min(width * 0.92, height * 1.25);
+    const halfW = meshScale * 0.46;
+    const halfH = Math.min(height * 0.36, meshScale * 0.31);
+    const dispScale = Math.max(0.42, Math.min(1.1, meshScale / 220));
+    const hasAudio = this.playing && this.smoothRms > 0.005;
 
     const pts = [];
     for (let r = 0; r < rows; r++) {
       const rowPts = [];
       const v = r / (rows - 1);
-      const depthScale = 0.46 + v * 0.72;
-      const baseY = height * (0.2 + v * 0.74);
+      const depthScale = 0.5 + v * 0.64;
+      const baseY = height * 0.56 + (v - 0.5) * 2 * halfH;
 
       for (let c = 0; c < cols; c++) {
         const u = (c / (cols - 1)) * 2 - 1;
@@ -188,22 +250,28 @@ export class VibeArtController {
         const dist = Math.sqrt(dx * dx + dy * dy);
         const angle = Math.atan2(dy, dx);
 
-        let disp = 0;
+        const specEnergy = this.waterfall[r][c] || 0;
+        let disp = -specEnergy * (this.playing ? 52 : 18);
+
         if (mode === 0) {
-          // Gravity well + radial ripple
-          disp =
-            -Math.exp(-dist * dist * 3.8) * (this.playing ? 34 : 22) +
-            Math.sin(dist * 7.5 - this.phase * 2.6) * (this.playing ? 11 : 5) * Math.exp(-dist * 0.7);
+          // Spectrum terrain + gravity well
+          const well = this.pointer.active ? -Math.exp(-dist * dist * 3.8) * 22 : 0;
+          const ambient = hasAudio
+            ? Math.sin(dist * 6 - this.phase * 2.2) * (3 + this.smoothBass * 7) * Math.exp(-dist * 0.8)
+            : (-Math.exp(-dist * dist * 3.8) * 18 + Math.sin(dist * 7.5 - this.phase * 2.6) * 4 * Math.exp(-dist * 0.7));
+          disp += well + ambient;
         } else if (mode === 1) {
-          // Spiral vortex torsion
-          disp = Math.sin(angle * 3 + dist * 6 - this.phase * 2.8) * 18 * Math.exp(-dist * 0.45);
+          // Spiral vortex modulated by spectral energy
+          const twist = 10 + this.smoothMid * 16;
+          disp += Math.sin(angle * 3 + dist * 6 - this.phase * 2.8) * twist * Math.exp(-dist * 0.45);
         } else if (mode === 2) {
-          // Dual-source wave interference
+          // Dual-source bass vs treble interference
           const d2 = Math.hypot(u + cx * 0.6, v * 2 - 1 + cy * 0.6);
-          disp = (Math.sin(dist * 9 - this.phase * 3) + Math.sin(d2 * 9 - this.phase * 2.5)) * 9;
+          const amp = 5 + (this.smoothBass + this.smoothHigh) * 8;
+          disp += (Math.sin(dist * 9 - this.phase * 3) + Math.sin(d2 * 9 - this.phase * 2.5)) * amp;
         } else {
-          // Traveling ocean crest
-          disp = Math.sin(u * 4.2 + this.phase * 2.2) * Math.cos(v * 3.4 - this.phase * 1.4) * 17;
+          // Traveling spectral crest
+          disp += Math.sin(u * 4.2 + this.phase * 2.2) * Math.cos(v * 3.4 - this.phase * 1.4) * (8 + this.smoothRms * 12);
         }
 
         // Add click shockwave ripples
@@ -215,8 +283,8 @@ export class VibeArtController {
           disp -= ring * rip.amp * fade;
         }
 
-        const sx = width * 0.5 + u * (width * 0.48) * depthScale;
-        const sy = baseY + disp * depthScale;
+        const sx = width * 0.5 + u * halfW * depthScale;
+        const sy = baseY + disp * dispScale * depthScale;
         rowPts.push([sx, sy]);
       }
       pts.push(rowPts);
@@ -275,6 +343,11 @@ export class VibeArtController {
     ctx.lineTo(cx + maxR, cy);
     ctx.moveTo(cx, cy - maxR);
     ctx.lineTo(cx, cy + maxR);
+    const diagR = maxR * 0.707;
+    ctx.moveTo(cx - diagR, cy - diagR);
+    ctx.lineTo(cx + diagR, cy + diagR);
+    ctx.moveTo(cx + diagR, cy - diagR);
+    ctx.lineTo(cx - diagR, cy + diagR);
     ctx.stroke();
 
     this.eyeCache = off;
@@ -300,21 +373,48 @@ export class VibeArtController {
     const maxR = Math.min(width, height) * 0.42;
     const orange = this.theme === 'light' ? '#e34c10' : '#ff6b2c';
     const pointerDelta = this.eyePointer.active ? (this.eyePointer.x - 0.5) * 3.2 : 0;
+    const isLight = this.theme === 'light';
 
-    // Harmonic Lissajous orbit
+    // Harmonic Lissajous orbit driven by spectral energy & centroid
     ctx.save();
-    ctx.strokeStyle = orange;
-    ctx.lineWidth = 1.45;
+    const orbitScale = 0.54 + Math.min(0.4, this.smoothRms * 0.48 + (this.playing ? 0.14 : 0.18));
+    ctx.strokeStyle = this.latestTelemetry
+      ? (isLight ? 'rgba(227, 76, 16, 0.35)' : 'rgba(255, 107, 44, 0.38)')
+      : orange;
+    ctx.lineWidth = this.latestTelemetry ? 1.15 : 1.45;
     ctx.beginPath();
     const steps = 110;
+    const fxMod = this.curFx + (this.playing ? this.smoothHigh * 0.35 : 0);
+    const fyMod = this.curFy + (this.playing ? this.smoothBass * 0.25 : 0);
     for (let i = 0; i <= steps; i++) {
       const t = (i / steps) * Math.PI * 2;
-      const x = cx + Math.sin(this.curFx * t + this.phase * 0.75 + pointerDelta) * maxR * 0.72;
-      const y = cy + Math.sin(this.curFy * t) * maxR * 0.72;
+      const x = cx + Math.sin(fxMod * t + this.phase * 0.75 + pointerDelta) * maxR * orbitScale;
+      const y = cy + Math.sin(fyMod * t) * maxR * orbitScale;
       if (i === 0) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
     }
     ctx.stroke();
+
+    // Real-time stereo M/S goniometer vector scope when audio is playing
+    const tel = this.latestTelemetry;
+    if (tel && tel.timeL && tel.timeR) {
+      const tL = tel.timeL;
+      const tR = tel.timeR;
+      const n = tL.length;
+      ctx.strokeStyle = orange;
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      for (let i = 0; i < n; i += 2) {
+        const l = tL[i];
+        const r = tR[i];
+        // Rotate 45 deg: vertical = Mono (L+R), horizontal = Side (L-R)
+        const sx = cx + (l - r) * 0.707 * maxR * 1.45;
+        const sy = cy - (l + r) * 0.707 * maxR * 1.45;
+        if (i === 0) ctx.moveTo(sx, sy);
+        else ctx.lineTo(sx, sy);
+      }
+      ctx.stroke();
+    }
 
     // Expanding sonar ping rings from clicks
     for (const ping of this.pings) {
@@ -327,10 +427,12 @@ export class VibeArtController {
       ctx.stroke();
     }
 
-    // Sweeping cursor dot
-    const dotA = this.phase * 1.15 + pointerDelta;
-    const dx = cx + Math.cos(dotA) * maxR * 0.94;
-    const dy = cy + Math.sin(dotA) * maxR * 0.94;
+    // Phase correlation / centroid dot around perimeter
+    const corrAngle = this.playing
+      ? (-Math.PI * 0.5 + (1 - this.smoothCorr) * Math.PI * 0.45 + pointerDelta * 0.4)
+      : (this.phase * 1.15 + pointerDelta);
+    const dx = cx + Math.cos(corrAngle) * maxR * 0.94;
+    const dy = cy + Math.sin(corrAngle) * maxR * 0.94;
     ctx.fillStyle = orange;
     ctx.beginPath();
     ctx.arc(dx, dy, 3, 0, Math.PI * 2);
