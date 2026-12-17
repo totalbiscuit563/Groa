@@ -1,0 +1,452 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Groa</title>
+  <link rel="icon" type="image/jpeg" href="./assets/icon-main.jpg" />
+  <script>
+    (function () {
+      try {
+        var t = localStorage.getItem('groa.theme');
+        document.documentElement.setAttribute('data-theme', t === 'light' ? 'light' : 'dark');
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&family=Oswald:wght@300;400;500;600&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="./styles/ethereal.css" />
+</head>
+<body class="hermes-portal-v2">
+  <div class="mist-canvas" aria-hidden="true">
+    <div class="aura aura-lavender"></div>
+    <div class="aura aura-rose"></div>
+    <div class="mist-grain"></div>
+  </div>
+
+  <!-- Drag & drop overlay -->
+  <div id="dropVeil" class="drop-veil" hidden aria-hidden="true">
+    <div class="drop-veil-inner">
+      <div class="veil-ring"></div>
+      <p class="veil-title">Drop file to open</p>
+      <p class="veil-sub">MP3 · WAV · MP4 · MOV</p>
+    </div>
+  </div>
+
+  <div class="hpv2-frame-shell app-shell">
+    <div class="hpv2-stage">
+      <!-- Left Navigation Rail -->
+      <nav id="portalRail" class="hpv2-rail" aria-label="Navigation">
+        <div class="hpv2-rail-art" aria-hidden="true"></div>
+
+        <div class="hpv2-rail-top">
+          <div class="hpv2-brand-row">
+            <div class="brand">
+              <span class="brand-sigil">
+                <img src="./assets/icon-main.jpg" alt="Groa" />
+              </span>
+              <div class="brand-text">
+                <h1 class="brand-name hpv2-gothic-face">
+                  <span>Groa</span>
+                </h1>
+              </div>
+            </div>
+            <button
+              id="collapseRailBtn"
+              class="hpv2-collapse-btn"
+              type="button"
+              aria-expanded="true"
+              aria-label="Collapse navigation"
+              title="Collapse navigation"
+            >
+              <svg viewBox="0 0 24 24" fill="currentColor" width="16" height="16" aria-hidden="true">
+                <path d="M4 4v16H2V4zm18 7v2H6v-2zm-12 2v2H8v-2zm2 2v2h-2v-2zm2 2v2h-2v-2zm-4-8v2H8V9zm2-2v2h-2V7zm2-2v2h-2V5z" />
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="hpv2-rail-scroll">
+          <div class="hpv2-rail-group">
+            <div class="hpv2-rail-label">MEDIA</div>
+            <input
+              id="fileInput"
+              type="file"
+              accept="audio/*,video/*,.mp3,.wav,.flac,.m4a,.ogg,.aac,.mp4,.mov,.webm,.m4v"
+              hidden
+            />
+            <input id="importInput" type="file" accept=".json,application/json" hidden />
+            <button id="openFileBtn" class="hpv2-nav-row hpv2-btn-sheen" type="button">
+              <span class="nav-glyph">⊕</span>
+              <span class="nav-text">Open File</span>
+            </button>
+            <button id="demoBtn" class="hpv2-nav-row hpv2-btn-sheen" type="button">
+              <span class="nav-glyph">♪</span>
+              <span class="nav-text">Sample</span>
+            </button>
+          </div>
+
+          <div class="hpv2-rail-group">
+            <div class="hpv2-rail-label">LAYOUT</div>
+            <button id="freeDragBtn" class="hpv2-nav-row hpv2-btn-sheen" type="button" hidden>
+              <span class="nav-glyph">⊞</span>
+              <span class="nav-text">Free Drag</span>
+            </button>
+            <button id="resetLayoutBtn" class="hpv2-nav-row hpv2-btn-sheen" type="button" hidden>
+              <span class="nav-glyph">↺</span>
+              <span class="nav-text">Reset Layout</span>
+            </button>
+            <button id="exportBtn" class="hpv2-nav-row hpv2-btn-sheen" type="button" hidden>
+              <span class="nav-glyph">↗</span>
+              <span class="nav-text">Export</span>
+            </button>
+            <button id="importBtn" class="hpv2-nav-row hpv2-btn-sheen" type="button" hidden>
+              <span class="nav-glyph">↙</span>
+              <span class="nav-text">Import</span>
+            </button>
+          </div>
+
+          <div class="hpv2-rail-group hpv2-rail-footer">
+            <button id="themeToggleBtn" class="hpv2-nav-row hpv2-btn-sheen theme-pill" type="button">
+              <span id="themeIcon" class="nav-glyph" aria-hidden="true">☾</span>
+              <span id="themeLabel" class="nav-text">Dark</span>
+            </button>
+            <button id="shortcutsBtn" class="hpv2-nav-row hpv2-btn-sheen" type="button">
+              <span class="nav-glyph">?</span>
+              <span class="nav-text">Shortcuts</span>
+            </button>
+          </div>
+        </div>
+      </nav>
+
+      <!-- Right Main Stage -->
+      <div class="hpv2-main-col">
+        <!-- Top Bar -->
+        <header class="top-bar hpv2-banner">
+          <div class="banner-left">
+            <div id="trackPill" class="track-pill" hidden>
+              <span id="trackKindDot" class="track-kind-dot"></span>
+              <span id="trackTitle" class="track-title">Untitled</span>
+              <span class="pill-divider">/</span>
+              <span id="trackMeta" class="track-meta">0:00</span>
+            </div>
+          </div>
+        </header>
+
+        <!-- Welcome View -->
+        <main id="welcomeView" class="welcome-sanctuary">
+          <div class="welcome-portal-grid">
+            <div class="hpv2-inverted-band">
+              <div class="hpv2-band-art" aria-hidden="true"></div>
+              <div class="hpv2-band-content">
+                <h2 class="welcome-heading hpv2-gothic-face">Drop audio or video</h2>
+                <p class="welcome-copy">
+                  MP3, WAV, MP4, MOV, WEBM
+                </p>
+                <div class="welcome-cta">
+                  <button id="welcomeOpenBtn" class="primary-pearl-btn hpv2-btn-sheen" type="button">
+                    Open File
+                  </button>
+                  <button id="welcomeDemoBtn" class="ghost-pill hpv2-btn-sheen" type="button">
+                    Sample
+                  </button>
+                </div>
+              </div>
+              <div class="welcome-art-frame">
+                <img id="welcomeArtImg" src="./assets/icon-main.jpg" alt="Groa" />
+              </div>
+            </div>
+          </div>
+        </main>
+
+        <!-- Studio Workspace -->
+        <main id="studioView" class="studio-workspace" hidden>
+          <div id="studioGrid" class="nous-grid">
+            <!-- Pane 1: Video -->
+            <section id="videoStage" class="pane video-stage span-5" hidden data-layout="theater" data-module-id="video">
+              <div class="pane-head module-drag-handle">
+                <div class="pane-title-wrap">
+                  <span class="drag-grip" aria-hidden="true">⋮⋮</span>
+                  <span class="pane-title">Video</span>
+                  <span class="pulse-dot"></span>
+                  <span id="videoSyncBadge" class="mono-badge">Synced</span>
+                </div>
+                <div class="video-layout-pills">
+                  <button class="mini-pill active" data-video-layout="theater" type="button">Fit</button>
+                  <button class="mini-pill" data-video-layout="compact" type="button">Small</button>
+                  <button class="mini-pill" data-video-layout="hidden" type="button">Hide</button>
+                </div>
+              </div>
+              <div class="video-frame-wrap">
+                <video id="videoEl" muted playsinline preload="auto"></video>
+              </div>
+            </section>
+
+            <!-- Pane 2: Waveform -->
+            <section class="pane waveform-sanctuary span-12" data-module-id="waveform">
+              <div class="pane-head module-drag-handle">
+                <div class="pane-title-wrap">
+                  <span class="drag-grip" aria-hidden="true">⋮⋮</span>
+                  <span class="pane-title">Waveform</span>
+                </div>
+                <div class="zoom-controls">
+                  <button id="zoomOutBtn" class="mini-pill" type="button" title="Zoom out (-)">−</button>
+                  <span id="zoomReadout" class="zoom-readout">1.0×</span>
+                  <button id="zoomInBtn" class="mini-pill" type="button" title="Zoom in (+)">+</button>
+                  <button id="zoomLoopBtn" class="mini-pill" type="button" title="Zoom to loop">Loop</button>
+                  <button id="zoomFitBtn" class="mini-pill" type="button" title="Fit entire track">Fit</button>
+                </div>
+              </div>
+
+              <div class="canvas-stage">
+                <canvas id="waveformCanvas" aria-label="Waveform"></canvas>
+                <div id="floatingRename" class="floating-rename" hidden>
+                  <input id="floatingRenameInput" type="text" maxlength="48" placeholder="Marker name..." />
+                </div>
+              </div>
+
+              <div class="overview-stage">
+                <canvas id="overviewCanvas" aria-label="Overview"></canvas>
+              </div>
+            </section>
+
+            <!-- Pane 3: Transport -->
+            <section class="pane control-card transport-card span-4" data-module-id="transport">
+              <div class="pane-head module-drag-handle">
+                <div class="pane-title-wrap">
+                  <span class="drag-grip" aria-hidden="true">⋮⋮</span>
+                  <span class="pane-title">Transport</span>
+                </div>
+                <div class="time-readout">
+                  <span id="currentTimeEl" class="time-current">0:00.0</span>
+                  <span class="time-sep">/</span>
+                  <span id="totalTimeEl" class="time-total">0:00.0</span>
+                </div>
+              </div>
+
+              <div class="transport-row">
+                <button id="rewindBtn" class="soft-circle-btn" type="button" title="Back 2s (←)">
+                  −2s
+                </button>
+                <button id="playPauseBtn" class="play-aura-btn hpv2-btn-sheen" type="button" title="Play / Pause (Space)">
+                  <span id="playIcon" class="play-glyph">▶</span>
+                </button>
+                <button id="forwardBtn" class="soft-circle-btn" type="button" title="Forward 2s (→)">
+                  +2s
+                </button>
+                <button id="restartBtn" class="soft-circle-btn" type="button" title="Start">
+                  ⏮
+                </button>
+              </div>
+
+              <div class="loop-controls">
+                <button
+                  id="anchorModeBtn"
+                  class="toggle-pill active"
+                  type="button"
+                  title="Return to starting spot on Play (R)"
+                >
+                  <span class="toggle-dot"></span>
+                  <span id="anchorModeLabel">Anchor</span>
+                </button>
+                <button id="loopToggleBtn" class="toggle-pill" type="button" title="Loop (L)">
+                  <span class="toggle-dot"></span>
+                  <span>Loop</span>
+                </button>
+                <button id="setLoopInBtn" class="mini-pill" type="button" title="Loop In (I)">In</button>
+                <button id="setLoopOutBtn" class="mini-pill" type="button" title="Loop Out (O)">Out</button>
+                <button id="clearLoopBtn" class="mini-pill" type="button" title="Clear loop (C)">Clear</button>
+              </div>
+              <p id="loopSpanReadout" class="loop-span-readout">No loop</p>
+            </section>
+
+            <!-- Pane 4: Tempo -->
+            <section class="pane control-card span-4" data-module-id="tempo">
+              <div class="pane-head module-drag-handle">
+                <div class="pane-title-wrap">
+                  <span class="drag-grip" aria-hidden="true">⋮⋮</span>
+                  <span class="pane-title">Tempo</span>
+                </div>
+                <button id="resetTempoBtn" class="micro-reset" type="button">Reset</button>
+              </div>
+
+              <div class="serif-readout-row">
+                <span id="tempoReadout" class="serif-readout hpv2-gothic-face">1.00×</span>
+                <span id="tempoPct" class="sub-readout">100%</span>
+              </div>
+
+              <div class="slider-row">
+                <button id="tempoDownBtn" class="step-btn" type="button">−</button>
+                <input
+                  id="tempoSlider"
+                  class="ethereal-slider"
+                  type="range"
+                  min="0.25"
+                  max="2.0"
+                  step="0.01"
+                  value="1.0"
+                  aria-label="Tempo"
+                />
+                <button id="tempoUpBtn" class="step-btn" type="button">+</button>
+              </div>
+
+              <div class="preset-chips">
+                <button class="chip-btn" data-tempo="0.5" type="button">0.50×</button>
+                <button class="chip-btn" data-tempo="0.65" type="button">0.65×</button>
+                <button class="chip-btn" data-tempo="0.75" type="button">0.75×</button>
+                <button class="chip-btn" data-tempo="0.85" type="button">0.85×</button>
+                <button class="chip-btn active" data-tempo="1.0" type="button">1.00×</button>
+                <button class="chip-btn" data-tempo="1.25" type="button">1.25×</button>
+              </div>
+            </section>
+
+            <!-- Pane 5: Transposition -->
+            <section class="pane control-card span-4" data-module-id="pitch">
+              <div class="pane-head module-drag-handle">
+                <div class="pane-title-wrap">
+                  <span class="drag-grip" aria-hidden="true">⋮⋮</span>
+                  <span class="pane-title">Transposition</span>
+                </div>
+                <button id="resetPitchBtn" class="micro-reset" type="button">Reset</button>
+              </div>
+
+              <div class="serif-readout-row">
+                <span id="pitchReadout" class="serif-readout hpv2-gothic-face">0 st</span>
+                <span id="pitchSubReadout" class="sub-readout">Concert</span>
+              </div>
+
+              <div class="slider-row">
+                <button id="semiDownBtn" class="step-btn" type="button">−</button>
+                <input
+                  id="semiSlider"
+                  class="ethereal-slider"
+                  type="range"
+                  min="-12"
+                  max="12"
+                  step="1"
+                  value="0"
+                  aria-label="Semitones"
+                />
+                <button id="semiUpBtn" class="step-btn" type="button">+</button>
+              </div>
+
+              <div class="fine-tune-row">
+                <span class="micro-label">Fine</span>
+                <input
+                  id="centsSlider"
+                  class="ethereal-slider thin"
+                  type="range"
+                  min="-50"
+                  max="50"
+                  step="1"
+                  value="0"
+                  aria-label="Cents"
+                />
+                <span id="centsReadout" class="cents-readout">0¢</span>
+              </div>
+
+              <div class="monitoring-row">
+                <div class="channel-pills" role="group" aria-label="Channel">
+                  <button class="mini-pill active" data-channel="stereo" type="button">Stereo</button>
+                  <button class="mini-pill" data-channel="mono" type="button">Mono</button>
+                  <button class="mini-pill" data-channel="left" type="button">L</button>
+                  <button class="mini-pill" data-channel="right" type="button">R</button>
+                  <button class="mini-pill" data-channel="side" type="button">Side</button>
+                </div>
+                <div class="vol-wrap" title="Volume">
+                  <span class="micro-label">Vol</span>
+                  <input
+                    id="volumeSlider"
+                    class="ethereal-slider thin"
+                    type="range"
+                    min="0"
+                    max="1.2"
+                    step="0.02"
+                    value="0.9"
+                    aria-label="Volume"
+                  />
+                </div>
+              </div>
+            </section>
+
+            <!-- Pane 6: Markers -->
+            <section class="pane markers-sanctuary span-7" data-module-id="markers">
+              <div class="pane-head module-drag-handle">
+                <div class="pane-title-wrap">
+                  <span class="drag-grip" aria-hidden="true">⋮⋮</span>
+                  <h2 class="pane-title">Markers</h2>
+                  <span id="markerCountBadge" class="count-badge">0</span>
+                </div>
+                <button id="addMarkerBtn" class="mini-pill active" type="button" title="Add marker (M)">
+                  + Mark
+                </button>
+              </div>
+
+              <div id="markersEmpty" class="markers-empty">
+                Press <kbd>M</kbd> to add a marker.
+              </div>
+              <ul id="markersList" class="markers-list"></ul>
+            </section>
+
+            <!-- Pane 7: Signal Mesh -->
+            <section class="pane vibe-module span-3" data-module-id="vibe-wire">
+              <div class="pane-head module-drag-handle">
+                <div class="pane-title-wrap">
+                  <span class="drag-grip" aria-hidden="true">⋮⋮</span>
+                  <span class="pane-title">Signal Mesh</span>
+                </div>
+              </div>
+              <div class="vibe-wire-wrap">
+                <canvas id="wireframeCanvas"></canvas>
+              </div>
+            </section>
+
+            <!-- Pane 8: Phase -->
+            <section class="pane vibe-poster-strip span-2" data-module-id="vibe-poster">
+              <div class="pane-head module-drag-handle">
+                <div class="pane-title-wrap">
+                  <span class="drag-grip" aria-hidden="true">⋮⋮</span>
+                  <span class="pane-title">Phase</span>
+                </div>
+              </div>
+              <div class="poster-eye-box">
+                <img id="phaseArtImg" class="phase-art-bg" src="./assets/art-eclipse.png" alt="" />
+                <canvas id="halftoneEyeCanvas"></canvas>
+              </div>
+            </section>
+          </div>
+        </main>
+      </div>
+    </div>
+  </div>
+
+  <!-- Shortcuts Modal -->
+  <div id="shortcutsModal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="shortcutsTitle">
+      <div class="modal-head">
+        <h2 id="shortcutsTitle" class="modal-title">Shortcuts</h2>
+        <button id="closeShortcutsBtn" class="icon-pill circle" type="button">×</button>
+      </div>
+      <div class="shortcuts-grid">
+        <div><kbd>Space</kbd><span>Play / Pause</span></div>
+        <div><kbd>R</kbd><span>Anchor / Resume mode</span></div>
+        <div><kbd>←</kbd> / <kbd>→</kbd><span>Nudge 2s (Shift: 0.25s)</span></div>
+        <div><kbd>M</kbd><span>Add marker</span></div>
+        <div><kbd>1</kbd> – <kbd>9</kbd><span>Jump to marker</span></div>
+        <div><kbd>L</kbd><span>Toggle loop</span></div>
+        <div><kbd>I</kbd> / <kbd>O</kbd><span>Loop In / Out</span></div>
+        <div><kbd>C</kbd><span>Clear loop</span></div>
+        <div><kbd>+</kbd> / <kbd>−</kbd><span>Zoom</span></div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" hidden></div>
+
+  <script type="module" src="./src/main.js"></script>
+</body>
+</html>
