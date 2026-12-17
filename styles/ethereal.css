@@ -1251,6 +1251,121 @@ input:focus-visible {
   color: var(--hpv2-brand);
 }
 
+/* Tempo Click & BPM Cluster */
+.tempo-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.tempo-bpm-cluster {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+}
+
+.bpm-step-btn {
+  padding: 1px 3px;
+  border: 0;
+  background: transparent;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  color: var(--hpv2-muted);
+  cursor: pointer;
+}
+
+.bpm-step-btn:hover {
+  color: var(--hpv2-brand-soft);
+}
+
+.bpm-readout {
+  padding: 0 2px;
+  border: 0;
+  background: transparent;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--hpv2-brand-soft);
+  letter-spacing: 0.02em;
+  cursor: text;
+  transition: color 70ms ease-out;
+}
+
+.bpm-readout:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.bpm-readout[hidden] { display: none; }
+
+.bpm-inline-input {
+  width: 54px;
+  padding: 1px 4px;
+  background: var(--hpv2-row-well);
+  border: 1px solid var(--hpv2-brand);
+  color: var(--hpv2-ink);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  text-align: center;
+  outline: none;
+}
+
+.bpm-inline-input::-webkit-outer-spin-button,
+.bpm-inline-input::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+.micro-reset.is-override {
+  color: var(--hpv2-brand-soft);
+}
+
+.song-start-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: -2px;
+}
+
+.song-start-readout {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--hpv2-muted);
+}
+
+.song-start-readout.is-active {
+  color: var(--hpv2-brand-soft);
+}
+
+.song-start-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.bpm-step-btn[hidden] { display: none; }
+
+[data-theme='light'] .bpm-readout {
+  color: var(--hpv2-brand);
+}
+
+.toggle-dot.is-beat-hit {
+  background: var(--hpv2-brand-soft);
+  box-shadow: 0 0 8px var(--hpv2-brand);
+  transform: scale(1.35);
+}
+
+.toggle-dot.is-beat-downbeat {
+  background: #ffffff;
+  box-shadow: 0 0 10px var(--hpv2-brand);
+  transform: scale(1.55);
+}
+
+.bpm-readout.is-beat-hit {
+  color: var(--hpv2-ink);
+}
+
 .fine-tune-row {
   display: flex;
   align-items: center;
@@ -1491,6 +1606,23 @@ input:focus-visible {
   gap: 6px;
   width: 82px;
   flex-shrink: 0;
+}
+
+.stem-mutes-row {
+  flex: 0 0 auto;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 3px 6px;
+  padding-top: 2px;
+}
+
+.stem-mutes-row .mini-pill {
+  text-align: left;
+  padding: 2px 3px;
+  font-size: 9.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* Signal Mesh & Phase Scope */

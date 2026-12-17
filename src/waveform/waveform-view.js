@@ -114,6 +114,10 @@ export class WaveformView {
     this.loopEnabled = false;
     this.loopStart = 0;
     this.loopEnd = 0;
+    this.beatTimes = null;
+    this.beatIsDownbeat = null;
+    this.clickEnabled = false;
+    this.songStart = 0;
 
     // Hit-test cache for marker pills [{ id, x, y, w, h, time }]
     this.markerRects = [];
@@ -150,7 +154,15 @@ export class WaveformView {
     this.render();
   }
 
-  syncState({ currentTime, anchorTime, anchorEnabled, markers, hasLoopSelection, loopEnabled, loopStart, loopEnd }) {
+  setBeats(beatTimes, beatIsDownbeat, clickEnabled = this.clickEnabled, songStart = this.songStart) {
+    this.beatTimes = beatTimes && beatTimes.length ? beatTimes : null;
+    this.beatIsDownbeat = beatIsDownbeat && beatIsDownbeat.length ? beatIsDownbeat : null;
+    this.clickEnabled = Boolean(clickEnabled);
+    if (typeof songStart === 'number') this.songStart = songStart;
+    this.render();
+  }
+
+  syncState({ currentTime, anchorTime, anchorEnabled, markers, hasLoopSelection, loopEnabled, loopStart, loopEnd, clickEnabled, songStart }) {
     if (typeof currentTime === 'number') this.currentTime = currentTime;
     if (typeof anchorTime === 'number') this.anchorTime = anchorTime;
     if (typeof anchorEnabled === 'boolean') this.anchorEnabled = anchorEnabled;
@@ -158,6 +170,8 @@ export class WaveformView {
     if (typeof hasLoopSelection === 'boolean') this.hasLoop = hasLoopSelection;
     if (typeof loopEnabled === 'boolean') this.loopEnabled = loopEnabled;
     if (typeof loopStart === 'number') this.loopStart = loopStart;
+    if (typeof clickEnabled === 'boolean') this.clickEnabled = clickEnabled;
+    if (typeof songStart === 'number') this.songStart = songStart;
     if (typeof loopEnd === 'number') this.loopEnd = loopEnd;
   }
 
@@ -529,8 +543,36 @@ export class WaveformView {
       return;
     }
 
-    // 1. Time grid & ruler ticks
+    // 1. Time grid & ruler ticks + detected beat grid
     this._drawTimeRuler(ctx, width, height, waveTop, pal);
+    this._drawBeatGrid(ctx, width, height, waveTop, pal);
+
+    // 1b. Song Start shade & marker line when track begins after 0:00
+    if (this.songStart > 0.02) {
+      const sx = this._timeToX(this.songStart, width);
+      if (sx > 0) {
+        ctx.save();
+        ctx.fillStyle = this.theme === 'light' ? 'rgba(15, 23, 42, 0.08)' : 'rgba(4, 6, 10, 0.42)';
+        ctx.fillRect(0, waveTop, Math.min(width, sx), waveHeight);
+        ctx.restore();
+      }
+      if (sx >= 0 && sx <= width) {
+        ctx.save();
+        ctx.strokeStyle = pal.playhead;
+        ctx.globalAlpha = 0.72;
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([2, 3]);
+        ctx.beginPath();
+        ctx.moveTo(sx, waveTop);
+        ctx.lineTo(sx, height);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.font = '600 9px "IBM Plex Mono", ui-monospace, monospace';
+        ctx.fillStyle = pal.playhead;
+        ctx.fillText('START', sx + 4, height - 6);
+        ctx.restore();
+      }
+    }
 
     // 2. Loop Veil (under waveform)
     if (this.hasLoop) {
@@ -669,6 +711,58 @@ export class WaveformView {
       ctx.stroke();
 
       ctx.fillText(formatTime(t, step < 1), x + 4, waveTop - 6);
+    }
+    ctx.restore();
+  }
+
+  _drawBeatGrid(ctx, width, height, waveTop, pal) {
+    if (!this.clickEnabled) return;
+    const beats = this.beatTimes;
+    if (!beats || beats.length < 2) return;
+
+    const span = this.viewEnd - this.viewStart;
+    if (span <= 0) return;
+
+    // Estimate average pixel spacing between beats inside visible window
+    const approxSpacingPx = ((beats[1] - beats[0]) / span) * width;
+    const showOffbeats = approxSpacingPx >= 13;
+    const barSpacingPx = approxSpacingPx * 4;
+    if (barSpacingPx < 10) return;
+
+    const downColor = this.theme === 'light' ? 'rgba(242, 92, 31, 0.34)' : 'rgba(255, 107, 44, 0.34)';
+    const beatColor = this.theme === 'light' ? 'rgba(15, 23, 42, 0.11)' : 'rgba(255, 255, 255, 0.095)';
+
+    ctx.save();
+    ctx.lineWidth = 1;
+    for (let i = 0; i < beats.length; i++) {
+      const t = beats[i];
+      if (this.songStart > 0.02 && t < this.songStart - 0.02) continue;
+      if (t < this.viewStart) continue;
+      if (t > this.viewEnd) break;
+
+      const isDown = Boolean(this.beatIsDownbeat && this.beatIsDownbeat[i]);
+      if (!isDown && !showOffbeats) continue;
+
+      const x = Math.round(this._timeToX(t, width)) + 0.5;
+      if (x < 0 || x > width) continue;
+
+      if (isDown) {
+        ctx.strokeStyle = downColor;
+        ctx.beginPath();
+        ctx.moveTo(x, waveTop);
+        ctx.lineTo(x, height);
+        ctx.stroke();
+
+        // Subtle orange cap tick at top edge of waveTop
+        ctx.fillStyle = downColor;
+        ctx.fillRect(x - 1, waveTop - 4, 2, 4);
+      } else {
+        ctx.strokeStyle = beatColor;
+        ctx.beginPath();
+        ctx.moveTo(x, height - 14);
+        ctx.lineTo(x, height);
+        ctx.stroke();
+      }
     }
     ctx.restore();
   }

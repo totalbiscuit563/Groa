@@ -274,12 +274,34 @@
                   <span class="pane-slash">//</span>
                   <span class="pane-title">Tempo</span>
                 </div>
-                <button id="resetTempoBtn" class="micro-reset" type="button">Reset</button>
+                <div class="tempo-head-actions">
+                  <button id="clickToggleBtn" class="toggle-pill" type="button" title="Detected Beat Click (K)">
+                    <span id="clickBeatDot" class="toggle-dot"></span>
+                    <span>Click</span>
+                  </button>
+                  <button id="tapTempoBtn" class="micro-reset" type="button" title="Tap Tempo (T)">Tap</button>
+                  <button id="autoBpmBtn" class="micro-reset" type="button" title="Reset to automatic BPM detection">Auto</button>
+                  <button id="resetTempoBtn" class="micro-reset" type="button" title="Reset playback speed to 100%">Reset</button>
+                </div>
               </div>
 
               <div class="serif-readout-row">
                 <span id="tempoReadout" class="serif-readout hpv2-gothic-face">1.00×</span>
-                <span id="tempoPct" class="sub-readout">100%</span>
+                <div class="tempo-bpm-cluster">
+                  <button id="beatHalfBtn" class="bpm-step-btn" type="button" title="Half click tempo">÷2</button>
+                  <button id="bpmReadout" class="bpm-readout" type="button" title="Click to manually enter BPM">-- BPM</button>
+                  <input id="bpmInput" class="bpm-inline-input" type="number" min="30" max="320" step="0.1" aria-label="Manual BPM" hidden />
+                  <button id="beatDoubleBtn" class="bpm-step-btn" type="button" title="Double click tempo">×2</button>
+                  <span id="tempoPct" class="sub-readout">100%</span>
+                </div>
+              </div>
+
+              <div class="song-start-row">
+                <span id="songStartReadout" class="song-start-readout">Start 0:00.0</span>
+                <div class="song-start-actions">
+                  <button id="setSongStartBtn" class="bpm-step-btn" type="button" title="Set song beginning / Beat 1 at current spot (S)">Set Start</button>
+                  <button id="clearSongStartBtn" class="bpm-step-btn" type="button" title="Reset song start to 0:00" hidden>0:00</button>
+                </div>
               </div>
 
               <div class="slider-row">
@@ -443,17 +465,23 @@
               <ul id="markersList" class="markers-list"></ul>
             </section>
 
-            <!-- Pane 8: Signal Mesh -->
+            <!-- Pane 8: Spectral EQ & Stem Mutes -->
             <section class="pane vibe-module span-3" data-module-id="vibe-wire">
               <div class="pane-head module-drag-handle">
                 <div class="pane-title-wrap">
                   <span class="drag-grip" aria-hidden="true">⋮⋮</span>
                   <span class="pane-slash">//</span>
-                  <span class="pane-title">Signal Mesh</span>
+                  <span class="pane-title">Spectral EQ</span>
                 </div>
               </div>
               <div class="vibe-wire-wrap">
-                <canvas id="wireframeCanvas"></canvas>
+                <canvas id="spectralEqCanvas"></canvas>
+              </div>
+              <div class="stem-mutes-row" role="group" aria-label="Stem Mutes">
+                <button class="mini-pill" data-stem-mute="drums" type="button" title="Mute Drums">Mute Drums</button>
+                <button class="mini-pill" data-stem-mute="other" type="button" title="Mute Guitar, Keys &amp; Samples (all other instruments)">Mute Guitar/Keys</button>
+                <button class="mini-pill" data-stem-mute="bass" type="button" title="Mute Bass">Mute Bass</button>
+                <button class="mini-pill" data-stem-mute="vocals" type="button" title="Mute Vocals">Mute Vocals</button>
               </div>
             </section>
 
@@ -489,6 +517,9 @@
         <div><kbd>R</kbd><span>Anchor / Resume mode</span></div>
         <div><kbd>←</kbd> / <kbd>→</kbd><span>Nudge 2s (Shift: 0.25s)</span></div>
         <div><kbd>M</kbd><span>Add marker</span></div>
+        <div><kbd>K</kbd><span>Tempo click</span></div>
+        <div><kbd>T</kbd><span>Tap tempo</span></div>
+        <div><kbd>S</kbd><span>Set song start</span></div>
         <div><kbd>1</kbd> – <kbd>9</kbd><span>Jump to marker</span></div>
         <div><kbd>L</kbd><span>Toggle loop</span></div>
         <div><kbd>I</kbd> / <kbd>O</kbd><span>Loop In / Out</span></div>
