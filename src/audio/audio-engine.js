@@ -1,7 +1,9 @@
 /**
  * Main-thread Web Audio engine managing AudioContext, AudioWorkletNode,
- * peak extraction for waveform rendering, and smooth playhead interpolation.
+ * peak extraction for waveform rendering, beat/tempo detection, and smooth playhead interpolation.
  */
+
+import { detectBeatsAndTempo } from '../dsp/beat-detector.mjs';
 
 export function extractWaveformPeaks(audioBuffer, bucketSize = 256) {
   const numChannels = audioBuffer.numberOfChannels;
@@ -73,6 +75,12 @@ export class AudioEngine {
     this.cents = 0;
     this.volume = 0.9;
     this.channelMode = 'stereo';
+    this.stemMutes = { drums: false, other: false, bass: false, vocals: false };
+    this.clickEnabled = false;
+    this.clickVolume = 0.72;
+    this.beatTimes = new Float32Array(0);
+    this.beatIsDownbeat = new Uint8Array(0);
+    this.lastAudioBuffer = null;
     this.eqEnabled = true;
     this.eqBands = DEFAULT_EQ_BANDS.map((b) => ({ ...b }));
 
@@ -184,10 +192,14 @@ export class AudioEngine {
     this.playing = false;
     this.reportedSamplePos = 0;
     this.lastReportPerf = performance.now();
+    this.lastAudioBuffer = audioBuffer;
 
-    // Extract multi-resolution waveform peaks before transferring PCM buffers
+    // Extract multi-resolution waveform peaks & beat grid before transferring PCM buffers
     const finePeaks = extractWaveformPeaks(audioBuffer, 256);
     const overviewPeaks = extractWaveformPeaks(audioBuffer, 2048);
+    const beatAnalysis = detectBeatsAndTempo(audioBuffer);
+    this.beatTimes = beatAnalysis.beatTimes;
+    this.beatIsDownbeat = beatAnalysis.beatIsDownbeat;
 
     const leftCopy = new Float32Array(audioBuffer.getChannelData(0));
     const rightCopy =
@@ -205,7 +217,7 @@ export class AudioEngine {
       [leftCopy.buffer, rightCopy.buffer]
     );
 
-    // Re-apply current tempo, transposition, channel mode
+    // Re-apply current tempo, transposition, channel mode, stem mutes, and click grid
     this.worklet.port.postMessage({ type: 'setTempo', tempo: this.tempo });
     this.worklet.port.postMessage({
       type: 'setTransposition',
@@ -213,6 +225,9 @@ export class AudioEngine {
       cents: this.cents,
     });
     this.worklet.port.postMessage({ type: 'setChannelMode', mode: this.channelMode });
+    this.worklet.port.postMessage({ type: 'setStemMutes', mutes: this.stemMutes });
+    this.setBeatGrid(this.beatTimes, this.beatIsDownbeat);
+    this.setClickConfig(this.clickEnabled, this.clickVolume);
 
     return {
       duration: this.duration,
@@ -220,6 +235,7 @@ export class AudioEngine {
       channels: audioBuffer.numberOfChannels,
       finePeaks,
       overviewPeaks,
+      beatAnalysis,
     };
   }
 
@@ -295,6 +311,49 @@ export class AudioEngine {
     this.channelMode = mode;
     if (this.ready) {
       this.worklet.port.postMessage({ type: 'setChannelMode', mode });
+    }
+  }
+
+  setStemMutes(mutes) {
+    this.stemMutes = {
+      drums: Boolean(mutes?.drums),
+      other: Boolean(mutes?.other),
+      bass: Boolean(mutes?.bass),
+      vocals: Boolean(mutes?.vocals),
+    };
+    if (this.ready) {
+      this.worklet.port.postMessage({ type: 'setStemMutes', mutes: this.stemMutes });
+    }
+  }
+
+  setBeatGrid(beatTimes, beatIsDownbeat) {
+    this.beatTimes = beatTimes ? new Float32Array(beatTimes) : new Float32Array(0);
+    this.beatIsDownbeat = beatIsDownbeat ? new Uint8Array(beatIsDownbeat) : new Uint8Array(0);
+    if (this.ready) {
+      this.worklet.port.postMessage({
+        type: 'setBeatGrid',
+        beatTimes: this.beatTimes,
+        beatIsDownbeat: this.beatIsDownbeat,
+      });
+    }
+  }
+
+  reanalyzeTempo(startSec = 0) {
+    if (!this.lastAudioBuffer) return null;
+    return detectBeatsAndTempo(this.lastAudioBuffer, { startSec });
+  }
+
+  setClickConfig(enabled, volume = this.clickVolume) {
+    this.clickEnabled = Boolean(enabled);
+    if (typeof volume === 'number' && Number.isFinite(volume)) {
+      this.clickVolume = Math.max(0, Math.min(1.5, volume));
+    }
+    if (this.ready) {
+      this.worklet.port.postMessage({
+        type: 'setClickConfig',
+        enabled: this.clickEnabled,
+        volume: this.clickVolume,
+      });
     }
   }
 
@@ -376,6 +435,8 @@ export class AudioEngine {
 
     return {
       bands: this._bandOut,
+      freqBytes: this._freqBytes,
+      sampleRate: this.ctx.sampleRate || 48000,
       bass: bassSum / 6,
       mid: midSum / 9,
       high: highSum / 7,
@@ -391,7 +452,9 @@ export class AudioEngine {
     if (!this.ctx) return 0;
     const base = Number.isFinite(this.ctx.baseLatency) ? this.ctx.baseLatency : 0;
     const out = Number.isFinite(this.ctx.outputLatency) && this.ctx.outputLatency > 0 ? this.ctx.outputLatency : 0.025;
-    return Math.min(0.25, base + out);
+    const hasStemMute = this.stemMutes.drums || this.stemMutes.other || this.stemMutes.bass || this.stemMutes.vocals;
+    const stemDelay = hasStemMute && this.sampleRate > 0 ? (2560 / this.sampleRate) : 0;
+    return Math.min(0.32, base + out + stemDelay);
   }
 
   getCurrentTime() {

@@ -6,6 +6,8 @@ import { AutoSaveManager, sanitizeSessionFileName } from '../src/state/autosave-
 import { AsciiAngelController } from '../src/ui/ascii-angel.js';
 import { AsciiSheetController } from '../src/ui/ascii-sheet.js';
 import { computeBiquadMagnitudeDb } from '../src/ui/eq-view.js';
+import { StemIsolator } from '../src/dsp/stem-isolator.mjs';
+import { detectBeatsAndTempo, buildUniformBeatGrid, getLocalBpmAtTime, rescaleBeatGrid } from '../src/dsp/beat-detector.mjs';
 
 test('formatTime and formatTranspositionLabel work accurately', () => {
   assert.equal(formatTime(65.4), '1:05.4');
@@ -303,4 +305,380 @@ test('Parametric EQ bands persist in SessionStore and compute accurate dB curve'
 
   store2.resetEq();
   assert.equal(store2.state.eqBands[1].gain, 0);
+});
+
+test('StemIsolator Music Rebalance STFT mutes stems cleanly individually and in a full 4-stem mix', () => {
+  const sr = 48000;
+  const N = 24000; // 500ms so STFT + HPSS history reaches full steady state
+  const rms = (arr, start = Math.floor(N * 0.4), end = N) => {
+    let s = 0;
+    for (let i = start; i < end; i++) s += arr[i] * arr[i];
+    return Math.sqrt(s / (end - start));
+  };
+
+  // 1. Mute Bass attenuates 70Hz sine sharply
+  const isoBass = new StemIsolator(sr);
+  isoBass.setMutes({ bass: true });
+  const l1 = new Float32Array(N);
+  const r1 = new Float32Array(N);
+  for (let i = 0; i < N; i++) {
+    l1[i] = r1[i] = Math.sin((2 * Math.PI * 70 * i) / sr);
+  }
+  isoBass.processBlock(l1, r1, N);
+  assert.ok(rms(l1) < 0.06, `Expected 70Hz bass heavily muted, got RMS ${rms(l1)}`);
+
+  // 2. Mute Vocals attenuates center-panned 1000Hz voice while preserving stereo side 1000Hz guitar
+  const isoVoc = new StemIsolator(sr);
+  isoVoc.setMutes({ vocals: true });
+  const vL = new Float32Array(N);
+  const vR = new Float32Array(N);
+  for (let i = 0; i < N; i++) {
+    vL[i] = vR[i] = Math.sin((2 * Math.PI * 1000 * i) / sr);
+  }
+  isoVoc.processBlock(vL, vR, N);
+  assert.ok(rms(vL) < 0.06, `Expected center 1kHz vocal muted, got RMS ${rms(vL)}`);
+
+  const isoVocSide = new StemIsolator(sr);
+  isoVocSide.setMutes({ vocals: true });
+  const sL = new Float32Array(N);
+  const sR = new Float32Array(N);
+  for (let i = 0; i < N; i++) {
+    const val = Math.sin((2 * Math.PI * 1000 * i) / sr);
+    sL[i] = val;
+    sR[i] = -val;
+  }
+  isoVocSide.processBlock(sL, sR, N);
+  assert.ok(rms(sL) > 0.65, `Expected stereo side instrument preserved during Mute Vocals, got RMS ${rms(sL)}`);
+
+  // 3. Mute Guitar/Keys ("other") attenuates panned stereo instruments while preserving center energy
+  const isoOther = new StemIsolator(sr);
+  isoOther.setMutes({ other: true });
+  const oL = new Float32Array(N);
+  const oR = new Float32Array(N);
+  for (let i = 0; i < N; i++) {
+    const val = Math.sin((2 * Math.PI * 1000 * i) / sr);
+    oL[i] = val;
+    oR[i] = -val;
+  }
+  isoOther.processBlock(oL, oR, N);
+  assert.ok(rms(oL) < 0.06, `Expected stereo side instruments muted, got RMS ${rms(oL)}`);
+
+  // 4. Mute Drums suppresses drum transient burst (checked at latency-aligned peak window)
+  const isoDrums = new StemIsolator(sr);
+  isoDrums.setMutes({ drums: true });
+  const delay = isoDrums.getLatencySamples();
+  const hitStart = 8000;
+  const hitEnd = 8400;
+  const dL = new Float32Array(N);
+  const dR = new Float32Array(N);
+  for (let i = 0; i < N; i++) {
+    const steady = 0.05 * Math.sin((2 * Math.PI * 440 * i) / sr);
+    const hit = i >= hitStart && i < hitEnd ? 0.9 * Math.sin((2 * Math.PI * 120 * i) / sr) : 0;
+    dL[i] = dR[i] = steady + hit;
+  }
+  isoDrums.processBlock(dL, dR, N);
+  let maxHit = 0;
+  for (let i = hitStart + delay; i < hitEnd + delay + 256; i++) {
+    maxHit = Math.max(maxHit, Math.abs(dL[i]));
+  }
+  assert.ok(maxHit < 0.25, `Expected STFT drum hit transient suppressed, got peak ${maxHit}`);
+
+  // 5. Full 4-stem polyphonic Music Rebalance test: mute each stem while keeping the other 3 intact
+  const makePolyMix = (inc) => {
+    const M = 48000;
+    const l = new Float32Array(M);
+    const r = new Float32Array(M);
+    for (let i = 0; i < M; i++) {
+      let sl = 0;
+      let sr_ = 0;
+      if (inc.bass) {
+        const b = 0.55 * (Math.sin((2 * Math.PI * 82.4 * i) / sr) + 0.35 * Math.sin((2 * Math.PI * 164.8 * i) / sr));
+        sl += b;
+        sr_ += b;
+      }
+      if (inc.vocals) {
+        const v = 0.45 * (Math.sin((2 * Math.PI * 260 * i) / sr) + 0.7 * Math.sin((2 * Math.PI * 520 * i) / sr) + 0.45 * Math.sin((2 * Math.PI * 1040 * i) / sr));
+        sl += v;
+        sr_ += v;
+      }
+      if (inc.other) {
+        const g1 = 0.4 * (Math.sin((2 * Math.PI * 330 * i) / sr) + 0.5 * Math.sin((2 * Math.PI * 660 * i) / sr));
+        const g2 = 0.4 * (Math.sin((2 * Math.PI * 415 * i) / sr) + 0.5 * Math.sin((2 * Math.PI * 830 * i) / sr));
+        sl += g1 + 0.25 * g2;
+        sr_ += 0.25 * g1 + g2;
+      }
+      if (inc.drums) {
+        const pos = i % 12000;
+        const kick = pos < 800 ? 0.85 * Math.sin((2 * Math.PI * 65 * i) / sr) * Math.exp(-pos / 250) : 0;
+        const snare = pos < 900 ? 0.65 * Math.sin((2 * Math.PI * 195 * i) / sr + 2 * Math.sin(i * 0.3)) * Math.exp(-pos / 260) : 0;
+        sl += kick + snare;
+        sr_ += kick + snare;
+      }
+      l[i] = sl;
+      r[i] = sr_;
+    }
+    return { l, r };
+  };
+
+  for (const stem of ['bass', 'vocals', 'other', 'drums']) {
+    const full = makePolyMix({ bass: true, vocals: true, other: true, drums: true });
+    const iso = new StemIsolator(sr);
+    iso.setMutes({ [stem]: true });
+    iso.processBlock(full.l, full.r, full.l.length);
+    const D = iso.getLatencySamples();
+    const ideal = makePolyMix({
+      bass: stem !== 'bass',
+      vocals: stem !== 'vocals',
+      other: stem !== 'other',
+      drums: stem !== 'drums',
+    });
+    let errSq = 0;
+    let refSq = 0;
+    for (let i = 16000; i < 42000; i++) {
+      const diff = full.l[i + D] - ideal.l[i];
+      errSq += diff * diff;
+      refSq += ideal.l[i] * ideal.l[i];
+    }
+    const residualDb = 10 * Math.log10((errSq + 1e-9) / (refSq + 1e-9));
+    assert.ok(residualDb < -17.0, `Expected <= -17 dB residual error when muting ${stem} in full mix, got ${residualDb.toFixed(1)} dB`);
+  }
+
+  // 6. SessionStore persists stemMutes across export/import
+  const store = new SessionStore();
+  store.loadTrack({ fileName: 'mix.wav', fileSize: 100, duration: 60, sampleRate: 48000, channels: 2, isVideo: false });
+  store.toggleStemMute('drums');
+  store.toggleStemMute('vocals');
+  const json = store.exportJSON();
+  const store2 = new SessionStore();
+  store2.loadTrack({ fileName: 'mix.wav', fileSize: 100, duration: 60, sampleRate: 48000, channels: 2, isVideo: false });
+  store2.importJSON(json);
+  assert.deepEqual(store2.state.stemMutes, { drums: true, other: false, bass: false, vocals: true });
+});
+
+test('detectBeatsAndTempo tracks steady and drifting beats, rescales subdivisions, and persists click settings', () => {
+  const sr = 48000;
+  const makeGroove = (bpm, dur = 16, drift = 0, offset = 0.25) => {
+    const N = sr * dur;
+    const left = new Float32Array(N);
+    let t = offset;
+    let beat = 0;
+    while (t < dur) {
+      const s0 = Math.floor(t * sr);
+      const isDown = (beat % 4) === 0;
+      const isSnare = (beat % 2) === 1;
+      for (let i = 0; i < 1600 && s0 + i < N; i++) {
+        const kick = (beat % 2 === 0) ? 0.85 * Math.sin((2 * Math.PI * 62 * i) / sr) * Math.exp(-i / 350) : 0;
+        const snare = isSnare ? 0.55 * (((i * 2654435761) & 255) / 128 - 1) * Math.exp(-i / 240) : 0;
+        const downAccent = isDown ? 0.28 * Math.sin((2 * Math.PI * 110 * i) / sr) * Math.exp(-i / 180) : 0;
+        left[s0 + i] += kick + snare + downAccent;
+      }
+      t += 60 / (bpm + drift * (t / dur));
+      beat++;
+    }
+    return { left, sampleRate: sr };
+  };
+
+  // 1. 120 BPM standard groove -> locks BPM and phase within 15 ms
+  const g120 = detectBeatsAndTempo(makeGroove(120, 16, 0, 0.25));
+  assert.ok(Math.abs(g120.bpm - 120) <= 0.5, `Expected 120 BPM, got ${g120.bpm}`);
+  assert.ok(Math.abs(g120.beatOffset - 0.25) < 0.025, `Expected 0.25s beatOffset, got ${g120.beatOffset}`);
+  assert.ok(g120.beatTimes.length >= 30, `Expected >= 30 beats, got ${g120.beatTimes.length}`);
+  assert.ok(g120.confidence > 0.75, `Expected high beat confidence, got ${g120.confidence}`);
+
+  // 2. 84 BPM groove -> resolves halftime cleanly without octave error
+  const g84 = detectBeatsAndTempo(makeGroove(84, 18, 0, 0.3));
+  assert.ok(Math.abs(g84.bpm - 84) <= 1.0, `Expected ~84 BPM, got ${g84.bpm}`);
+
+  // 3. Rescaling 2x and 0.5x preserves bar structure cleanly
+  const dbl = rescaleBeatGrid(g120, 2);
+  assert.ok(Math.abs(dbl.bpm - g120.bpm * 2) < 0.2);
+  assert.equal(dbl.beatTimes.length, g120.beatTimes.length * 2 - 1);
+
+  const half = rescaleBeatGrid(g120, 0.5);
+  assert.ok(Math.abs(half.bpm - g120.bpm * 0.5) < 0.2);
+  assert.ok(half.beatTimes.length >= Math.floor(g120.beatTimes.length / 2));
+
+  // 4. Uniform beat grid helper (Tap Tempo)
+  const tapGrid = buildUniformBeatGrid(10, 128, 1.5);
+  assert.equal(tapGrid.bpm, 128);
+  assert.ok(Array.from(tapGrid.beatTimes).some((t) => Math.abs(t - 1.5) < 1e-5));
+
+  // 5. SessionStore persists clickEnabled, beatMultiplier, customBpm, and customBeatAnchor
+  const store = new SessionStore();
+  store.loadTrack({ fileName: 'groove.wav', fileSize: 100, duration: 60, sampleRate: 48000, channels: 2, isVideo: false });
+  store.toggleClick();
+  store.setTapTempo(132.5, 0.42);
+  store.setBeatMultiplier(2);
+  const exported = store.exportJSON();
+
+  const store2 = new SessionStore();
+  store2.loadTrack({ fileName: 'groove.wav', fileSize: 100, duration: 60, sampleRate: 48000, channels: 2, isVideo: false });
+  store2.importJSON(exported);
+  assert.equal(store2.state.clickEnabled, true);
+  assert.equal(store2.state.customBpm, 132.5);
+  assert.ok(Math.abs(store2.state.customBeatAnchor - 0.42) < 1e-6);
+  assert.equal(store2.state.beatMultiplier, 2);
+});
+
+test('detectBeatsAndTempo tracks distorted metal sections with metric modulation and double-kick', () => {
+  const sr = 48000;
+  const dur = 30;
+  const N = sr * dur;
+  const left = new Float32Array(N);
+
+  // Heavy saturated distorted guitar wall-of-sound across entire track
+  for (let i = 0; i < N; i++) {
+    const gRaw = Math.sin((2 * Math.PI * 82.4 * i) / sr) + 0.7 * Math.sin((2 * Math.PI * 123.5 * i) / sr);
+    left[i] = 0.34 * Math.tanh(gRaw * 5.5);
+  }
+
+  const sections = [
+    { end: 10, bpm: 120, dbl: false },
+    { end: 20, bpm: 172, dbl: true },
+    { end: 30, bpm: 92, dbl: false },
+  ];
+  let t = 0.15;
+  for (const sec of sections) {
+    let b = 0;
+    const period = 60 / sec.bpm;
+    while (t < sec.end) {
+      const s0 = Math.floor(t * sr);
+      for (let i = 0; i < 1600 && s0 + i < N; i++) {
+        left[s0 + i] +=
+          ((b % 2 === 0) ? 0.9 * Math.sin((2 * Math.PI * 62 * i) / sr) * Math.exp(-i / 300) : 0) +
+          ((b % 2 === 1) ? 0.75 * (((i * 2654435761) & 255) / 128 - 1) * Math.exp(-i / 240) : 0);
+      }
+      if (sec.dbl) {
+        for (const sub of [0.25, 0.5, 0.75]) {
+          const ks = Math.floor((t + sub * period) * sr);
+          for (let i = 0; i < 700 && ks + i < N; i++) {
+            left[ks + i] += 0.42 * Math.sin((2 * Math.PI * 58 * i) / sr) * Math.exp(-i / 160);
+          }
+        }
+      }
+      t += period;
+      b++;
+    }
+  }
+
+  const res = detectBeatsAndTempo({ left, sampleRate: sr });
+  assert.equal(res.hasTempoChanges, true);
+  assert.ok(Math.abs(getLocalBpmAtTime(res, 5) - 120) <= 1.5, `Expected ~120 BPM at 5s, got ${getLocalBpmAtTime(res, 5)}`);
+  assert.ok(Math.abs(getLocalBpmAtTime(res, 15) - 172) <= 2.0, `Expected ~172 BPM at 15s, got ${getLocalBpmAtTime(res, 15)}`);
+  assert.ok(Math.abs(getLocalBpmAtTime(res, 25) - 92) <= 1.5, `Expected ~92 BPM at 25s, got ${getLocalBpmAtTime(res, 25)}`);
+});
+
+test('detectBeatsAndTempo locks onto human push/pull micro-timing and smooth accelerando', () => {
+  const sr = 48000;
+  const dur = 18;
+  const N = sr * dur;
+  const left = new Float32Array(N);
+  const trueHumanBeats = [];
+  let t = 0.25;
+  let b = 0;
+  while (t < dur - 0.5) {
+    const bt = t + 0.018 * Math.sin(b * 0.45);
+    trueHumanBeats.push(bt);
+    const s0 = Math.floor(bt * sr);
+    for (let i = 0; i < 1600 && s0 + i < N; i++) {
+      left[s0 + i] +=
+        ((b % 2 === 0) ? 0.9 * Math.sin((2 * Math.PI * 62 * i) / sr) * Math.exp(-i / 300) : 0) +
+        ((b % 2 === 1) ? 0.75 * (((i * 2654435761) & 255) / 128 - 1) * Math.exp(-i / 240) : 0);
+    }
+    t += 60 / 118;
+    b++;
+  }
+
+  const res = detectBeatsAndTempo({ left, sampleRate: sr });
+  let maxErrMs = 0;
+  for (const tb of trueHumanBeats) {
+    if (tb <= 1.0 || tb >= 17.0) continue;
+    let best = 1e9;
+    for (const db of res.beatTimes) {
+      const d = Math.abs(db - tb);
+      if (d < best) best = d;
+    }
+    maxErrMs = Math.max(maxErrMs, best * 1000);
+  }
+  assert.ok(maxErrMs < 8.0, `Expected human pocket lock within 8 ms, got max err ${maxErrMs.toFixed(1)} ms`);
+
+  // Smooth accelerando 105 -> 132 BPM
+  const accDur = 20;
+  const Na = sr * accDur;
+  const la = new Float32Array(Na);
+  let ta = 0.25;
+  let ba = 0;
+  while (ta < accDur - 0.5) {
+    const curBpm = 105 + 27 * (ta / accDur);
+    const s0 = Math.floor(ta * sr);
+    for (let i = 0; i < 1600 && s0 + i < Na; i++) {
+      la[s0 + i] +=
+        ((ba % 2 === 0) ? 0.9 * Math.sin((2 * Math.PI * 62 * i) / sr) * Math.exp(-i / 300) : 0) +
+        ((ba % 2 === 1) ? 0.75 * (((i * 2654435761) & 255) / 128 - 1) * Math.exp(-i / 240) : 0);
+    }
+    ta += 60 / curBpm;
+    ba++;
+  }
+  const resA = detectBeatsAndTempo({ left: la, sampleRate: sr });
+  assert.ok(getLocalBpmAtTime(resA, 16) - getLocalBpmAtTime(resA, 4) > 12, 'Expected accelerando BPM rise from 4s to 16s');
+});
+
+test('Manual BPM, Auto BPM reset, and non-zero songStart anchor beats cleanly', () => {
+  const sr = 48000;
+  const dur = 18;
+  const N = sr * dur;
+  const left = new Float32Array(N);
+
+  // 0.0s..4.2s = non-rhythmic feedback/crowd hum; actual 136 BPM song starts at 4.2s
+  for (let i = 0; i < Math.floor(4.2 * sr); i++) {
+    left[i] = 0.08 * Math.sin((2 * Math.PI * 110 * i) / sr);
+  }
+  let t = 4.2;
+  let b = 0;
+  while (t < dur) {
+    const s0 = Math.floor(t * sr);
+    for (let i = 0; i < 1600 && s0 + i < N; i++) {
+      left[s0 + i] +=
+        ((b % 2 === 0) ? 0.9 * Math.sin((2 * Math.PI * 62 * i) / sr) * Math.exp(-i / 300) : 0) +
+        ((b % 2 === 1) ? 0.75 * (((i * 2654435761) & 255) / 128 - 1) * Math.exp(-i / 240) : 0);
+    }
+    t += 60 / 136;
+    b++;
+  }
+
+  // 1. startSec = 4.2 ignores intro hum and keeps beats >= 4.2s
+  const autoStart = detectBeatsAndTempo({ left, sampleRate: sr }, { startSec: 4.2 });
+  assert.ok(Math.abs(autoStart.bpm - 136) <= 1.0, `Expected ~136 BPM from 4.2s start, got ${autoStart.bpm}`);
+  assert.ok(autoStart.beatTimes[0] >= 4.18, `Expected no beats before songStart 4.2s, got ${autoStart.beatTimes[0]}`);
+
+  // 2. Manual uniform grid respects minBeatSec = 4.2s
+  const manual = buildUniformBeatGrid(dur, 140, 4.2, 1, 4.2);
+  assert.equal(manual.bpm, 140);
+  assert.ok(Math.abs(manual.beatTimes[0] - 4.2) < 1e-6);
+  assert.equal(manual.beatIsDownbeat[0], 1);
+
+  // 3. SessionStore setManualBpm, setSongStart, clearSongStart, resetBeatOverride
+  const store = new SessionStore();
+  store.loadTrack({ fileName: 'intro-song.wav', fileSize: 100, duration: 120, sampleRate: 48000, channels: 2, isVideo: false });
+  store.setDetectedTempo(136);
+  store.setSongStart(4.2);
+  store.setManualBpm(140, store.state.songStart);
+  assert.equal(store.state.songStart, 4.2);
+  assert.equal(store.state.customBpm, 140);
+  assert.equal(store.state.customBeatAnchor, 4.2);
+
+  const exported = store.exportJSON();
+  const store2 = new SessionStore();
+  store2.loadTrack({ fileName: 'intro-song.wav', fileSize: 100, duration: 120, sampleRate: 48000, channels: 2, isVideo: false });
+  store2.importJSON(exported);
+  assert.equal(store2.state.songStart, 4.2);
+  assert.equal(store2.state.customBpm, 140);
+
+  store2.resetBeatOverride();
+  assert.equal(store2.state.customBpm, null);
+  assert.equal(store2.state.beatMultiplier, 1);
+  assert.equal(store2.state.songStart, 4.2);
+
+  store2.clearSongStart();
+  assert.equal(store2.state.songStart, 0);
 });

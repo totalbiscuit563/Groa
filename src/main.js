@@ -5,9 +5,11 @@ import { WaveformView } from './waveform/waveform-view.js';
 import { VideoStage } from './ui/video-stage.js';
 import { DragLayoutManager } from './ui/drag-layout.js';
 import { VibeArtController } from './ui/vibe-art.js';
+import { SpectralEqView } from './ui/spectral-eq-view.js';
 import { AsciiSheetController } from './ui/ascii-sheet.js';
 import { AsciiAngelController } from './ui/ascii-angel.js';
 import { EqView } from './ui/eq-view.js';
+import { buildUniformBeatGrid, getLocalBpmAtTime, rescaleBeatGrid } from './dsp/beat-detector.mjs';
 import { createSereneSampleBuffer } from './utils/demo-generator.js';
 import { formatTime, formatTranspositionLabel, isVideoFile } from './utils/format.js';
 
@@ -92,6 +94,17 @@ const els = {
   tempoDownBtn: document.getElementById('tempoDownBtn'),
   tempoUpBtn: document.getElementById('tempoUpBtn'),
   resetTempoBtn: document.getElementById('resetTempoBtn'),
+  clickToggleBtn: document.getElementById('clickToggleBtn'),
+  clickBeatDot: document.getElementById('clickBeatDot'),
+  tapTempoBtn: document.getElementById('tapTempoBtn'),
+  autoBpmBtn: document.getElementById('autoBpmBtn'),
+  beatHalfBtn: document.getElementById('beatHalfBtn'),
+  bpmReadout: document.getElementById('bpmReadout'),
+  bpmInput: document.getElementById('bpmInput'),
+  beatDoubleBtn: document.getElementById('beatDoubleBtn'),
+  songStartReadout: document.getElementById('songStartReadout'),
+  setSongStartBtn: document.getElementById('setSongStartBtn'),
+  clearSongStartBtn: document.getElementById('clearSongStartBtn'),
 
   pitchReadout: document.getElementById('pitchReadout'),
   pitchSubReadout: document.getElementById('pitchSubReadout'),
@@ -112,7 +125,7 @@ const els = {
   eqResetBtn: document.getElementById('eqResetBtn'),
   eqQSlider: document.getElementById('eqQSlider'),
   eqReadout: document.getElementById('eqReadout'),
-  wireframeCanvas: document.getElementById('wireframeCanvas'),
+  spectralEqCanvas: document.getElementById('spectralEqCanvas'),
   halftoneEyeCanvas: document.getElementById('halftoneEyeCanvas'),
   toast: document.getElementById('toast'),
 };
@@ -125,6 +138,8 @@ const dragLayout = new DragLayoutManager({
     waveformView.render();
     eqView?.resize();
     eqView?.render();
+    spectralEq?.resize();
+    spectralEq?.render();
   },
 });
 
@@ -141,8 +156,13 @@ if (els.tempoHashes) {
 }
 
 const vibeArt = new VibeArtController({
-  wireframeCanvas: els.wireframeCanvas,
+  wireframeCanvas: null,
   halftoneCanvas: els.halftoneEyeCanvas,
+  getAudioTelemetry: () => audioEngine.getAudioTelemetry(),
+});
+
+const spectralEq = new SpectralEqView({
+  canvas: els.spectralEqCanvas,
   getAudioTelemetry: () => audioEngine.getAudioTelemetry(),
 });
 
@@ -357,15 +377,34 @@ function activateStudioWithTrack(decoded) {
   els.zoomReadout.textContent = '1.0×';
   anchorTime = 0;
 
+  if (s.songStart > 0.04) {
+    const startGrid = audioEngine.reanalyzeTempo(s.songStart);
+    detectedBeatGrid = startGrid || decoded.beatAnalysis || null;
+    lastAnalyzedStartSec = s.songStart;
+  } else if (decoded.beatAnalysis) {
+    detectedBeatGrid = decoded.beatAnalysis;
+    lastAnalyzedStartSec = 0;
+  } else {
+    detectedBeatGrid = null;
+    lastAnalyzedStartSec = 0;
+  }
+  if (detectedBeatGrid) {
+    store.state.detectedBpm = detectedBeatGrid.bpm > 0 ? Math.round(detectedBeatGrid.bpm * 10) / 10 : 0;
+  }
+
   waveformView.setTrack({
     duration: decoded.duration,
     sampleRate: decoded.sampleRate,
     finePeaks: decoded.finePeaks,
     overviewPeaks: decoded.overviewPeaks,
   });
+  if (s.songStart > 0) {
+    anchorTime = s.songStart;
+  }
   waveformView.setAnchor(anchorTime, anchorMode);
 
   syncAudioEngineFromStore();
+  syncBeatGridFromStore();
   renderAllUI();
 }
 
@@ -398,16 +437,125 @@ function toggleAnchorMode() {
 }
 updateAnchorUI();
 
+let detectedBeatGrid = null;
+let activeBeatGrid = null;
+let lastAnalyzedStartSec = 0;
+let lastVisualBeatIdx = -1;
+let beatPulseClearTimer = null;
+
+function getEffectiveGridBpm(atSec = audioEngine.getCurrentTime()) {
+  const s = store.state;
+  if (s.customBpm) return s.customBpm * (s.beatMultiplier || 1);
+  if (activeBeatGrid) {
+    const local = getLocalBpmAtTime(activeBeatGrid, Math.max(s.songStart || 0, atSec));
+    if (local > 0) return local;
+  }
+  const base = s.detectedBpm || 0;
+  return base > 0 ? base * (s.beatMultiplier || 1) : 0;
+}
+
+function updateLiveBpmReadout(atSec = audioEngine.getCurrentTime()) {
+  if (!els.bpmReadout) return;
+  const baseBpm = getEffectiveGridBpm(atSec);
+  if (baseBpm > 0) {
+    const liveBpm = Math.round(baseBpm * store.state.tempo);
+    const label = `${liveBpm} BPM`;
+    if (els.bpmReadout.textContent !== label) {
+      els.bpmReadout.textContent = label;
+    }
+  } else if (els.bpmReadout.textContent !== '-- BPM') {
+    els.bpmReadout.textContent = '-- BPM';
+  }
+}
+
+function filterGridAfterSongStart(grid, songStartSec) {
+  if (!grid || !grid.beatTimes || grid.beatTimes.length === 0 || songStartSec <= 0.02) {
+    return grid;
+  }
+  const minT = songStartSec - 0.02;
+  let firstIdx = 0;
+  while (firstIdx < grid.beatTimes.length && grid.beatTimes[firstIdx] < minT) {
+    firstIdx++;
+  }
+  if (firstIdx === 0) return grid;
+  return {
+    ...grid,
+    beatTimes: grid.beatTimes.subarray(firstIdx),
+    beatBpms: grid.beatBpms ? grid.beatBpms.subarray(firstIdx) : undefined,
+    beatIsDownbeat: grid.beatIsDownbeat ? grid.beatIsDownbeat.subarray(firstIdx) : undefined,
+  };
+}
+
+function syncBeatGridFromStore() {
+  const s = store.state;
+  const songStart = s.songStart || 0;
+
+  if (!s.customBpm && audioEngine.lastAudioBuffer && Math.abs(songStart - lastAnalyzedStartSec) > 0.02) {
+    const reanalyzed = audioEngine.reanalyzeTempo(songStart);
+    if (reanalyzed) {
+      detectedBeatGrid = reanalyzed;
+      store.state.detectedBpm = reanalyzed.bpm > 0 ? Math.round(reanalyzed.bpm * 10) / 10 : 0;
+    }
+    lastAnalyzedStartSec = songStart;
+  }
+
+  const baseGrid = s.customBpm && s.duration > 0
+    ? buildUniformBeatGrid(s.duration, s.customBpm, s.customBeatAnchor, 1, songStart)
+    : filterGridAfterSongStart(detectedBeatGrid, songStart);
+  activeBeatGrid = baseGrid ? rescaleBeatGrid(baseGrid, s.beatMultiplier || 1) : null;
+
+  if (activeBeatGrid && activeBeatGrid.beatTimes?.length > 0) {
+    audioEngine.setBeatGrid(activeBeatGrid.beatTimes, activeBeatGrid.beatIsDownbeat);
+    waveformView.setBeats(activeBeatGrid.beatTimes, activeBeatGrid.beatIsDownbeat, s.clickEnabled, songStart);
+  } else {
+    audioEngine.setBeatGrid(null, null);
+    waveformView.setBeats(null, null, s.clickEnabled, songStart);
+  }
+  audioEngine.setClickConfig(s.clickEnabled);
+}
+
+function findBeatAtOrBefore(beatTimes, sec) {
+  let lo = 0;
+  let hi = beatTimes.length - 1;
+  let ans = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (beatTimes[mid] <= sec) {
+      ans = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return ans;
+}
+
+function triggerVisualBeatFlash(isDownbeat) {
+  if (els.clickBeatDot) {
+    els.clickBeatDot.classList.add('is-beat-hit');
+    els.clickBeatDot.classList.toggle('is-beat-downbeat', Boolean(isDownbeat));
+  }
+  els.bpmReadout?.classList.add('is-beat-hit');
+  clearTimeout(beatPulseClearTimer);
+  beatPulseClearTimer = setTimeout(() => {
+    els.clickBeatDot?.classList.remove('is-beat-hit', 'is-beat-downbeat');
+    els.bpmReadout?.classList.remove('is-beat-hit');
+  }, 95);
+}
+
 function syncAudioEngineFromStore() {
   const s = store.state;
   audioEngine.setTempo(s.tempo);
   audioEngine.setTransposition(s.semitones, s.cents);
   audioEngine.setChannelMode(s.channelMode);
+  audioEngine.setStemMutes(s.stemMutes);
+  audioEngine.setClickConfig(s.clickEnabled);
   audioEngine.setVolume(s.volume);
   audioEngine.setEq(s.eqEnabled, s.eqBands);
   audioEngine.setLoop(s.loopEnabled && s.hasLoopSelection, s.loopStart, s.loopEnd);
   videoStage.setTempo(s.tempo);
   vibeArt.setPlayback(audioEngine.playing, s.tempo);
+  spectralEq.setState({ playing: audioEngine.playing, mutes: s.stemMutes });
   asciiAngel.setPlayback(audioEngine.playing);
 }
 
@@ -426,6 +574,7 @@ async function togglePlayPause() {
     videoStage.play(audioEngine.getCurrentTime(), store.state.tempo);
   }
   vibeArt.setPlayback(audioEngine.playing, store.state.tempo);
+  spectralEq.setState({ playing: audioEngine.playing, mutes: store.state.stemMutes });
   asciiAngel.setPlayback(audioEngine.playing);
   updatePlayButtonUI();
 }
@@ -443,6 +592,7 @@ function seekTo(seconds, { updateAnchor = true } = {}) {
   els.currentTimeEl.textContent = formatTime(t);
   waveformView.setPlayhead(t);
   waveformView.render();
+  updateLiveBpmReadout(t);
 }
 
 audioEngine.onLoopWrap = (timeSec) => {
@@ -452,6 +602,7 @@ audioEngine.onLoopWrap = (timeSec) => {
 audioEngine.onEnded = () => {
   videoStage.pause(store.state.duration);
   vibeArt.setPlayback(false, store.state.tempo);
+  spectralEq.setState({ playing: false, mutes: store.state.stemMutes });
   asciiAngel.setPlayback(false);
   updatePlayButtonUI();
   autoSave.onPlaybackPaused();
@@ -465,9 +616,25 @@ function animationLoop() {
       els.currentTimeEl.textContent = formatTime(t);
       waveformView.setPlayhead(t);
       waveformView.render();
-      const videoTargetSec = Math.max(0, t - audioEngine.getOutputLatencySec());
-      videoStage.syncTick(videoTargetSec, true, store.state.tempo);
+      const heardSec = Math.max(0, t - audioEngine.getOutputLatencySec());
+      videoStage.syncTick(heardSec, true, store.state.tempo);
+      updateLiveBpmReadout(heardSec);
+
+      const beats = activeBeatGrid?.beatTimes;
+      if (store.state.clickEnabled && beats && beats.length > 0) {
+        const idx = findBeatAtOrBefore(beats, heardSec);
+        if (idx >= 0 && idx !== lastVisualBeatIdx && (heardSec - beats[idx]) < 0.095) {
+          lastVisualBeatIdx = idx;
+          const isDown = Boolean(activeBeatGrid.beatIsDownbeat?.[idx]);
+          triggerVisualBeatFlash(isDown);
+        } else if (idx < 0) {
+          lastVisualBeatIdx = -1;
+        }
+      } else {
+        lastVisualBeatIdx = -1;
+      }
     } else {
+      lastVisualBeatIdx = -1;
       videoStage.syncTick(t, false, store.state.tempo);
     }
   }
@@ -513,8 +680,11 @@ els.floatingRenameInput.addEventListener('blur', () => commitFloatingRename(true
 // --- UI Rendering ---
 store.subscribe((_state, reason) => {
   syncAudioEngineFromStore();
+  if (reason === 'beatGrid' || reason === 'songStart' || reason === 'click' || reason === 'imported' || reason === 'trackLoaded') {
+    syncBeatGridFromStore();
+  }
   renderAllUI(reason);
-  if (['tempo', 'transposition', 'channelMode', 'loop', 'markers', 'eq', 'imported'].includes(reason)) {
+  if (['tempo', 'transposition', 'channelMode', 'stemMutes', 'click', 'beatGrid', 'songStart', 'loop', 'markers', 'eq', 'imported'].includes(reason)) {
     autoSave.markDirty();
   }
 });
@@ -529,7 +699,7 @@ function renderAllUI() {
   const s = store.state;
   updatePlayButtonUI();
 
-  // Tempo UI
+  // Tempo & Detected BPM Click UI
   els.tempoSlider.value = String(s.tempo);
   els.tempoReadout.textContent = `${s.tempo.toFixed(2)}×`;
   els.tempoPct.textContent = `${Math.round(s.tempo * 100)}%`;
@@ -537,6 +707,27 @@ function renderAllUI() {
     const val = Number(btn.dataset.tempo);
     btn.classList.toggle('active', Math.abs(val - s.tempo) < 0.005);
   });
+  if (els.clickToggleBtn) {
+    els.clickToggleBtn.classList.toggle('active', Boolean(s.clickEnabled));
+  }
+  if (!s.clickEnabled) {
+    clearTimeout(beatPulseClearTimer);
+    els.clickBeatDot?.classList.remove('is-beat-hit', 'is-beat-downbeat');
+    els.bpmReadout?.classList.remove('is-beat-hit');
+  }
+  if (els.autoBpmBtn) {
+    const isOverridden = Boolean(s.customBpm || (s.beatMultiplier && s.beatMultiplier !== 1));
+    els.autoBpmBtn.classList.toggle('is-override', isOverridden);
+  }
+  if (els.songStartReadout) {
+    const startSec = s.songStart || 0;
+    els.songStartReadout.textContent = `Start ${formatTime(startSec)}`;
+    els.songStartReadout.classList.toggle('is-active', startSec > 0.02);
+  }
+  if (els.clearSongStartBtn) {
+    els.clearSongStartBtn.hidden = (s.songStart || 0) <= 0.02;
+  }
+  updateLiveBpmReadout();
 
   // Transposition UI
   els.semiSlider.value = String(s.semitones);
@@ -549,6 +740,12 @@ function renderAllUI() {
   // Channel mode pills
   document.querySelectorAll('[data-channel]').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.channel === s.channelMode);
+  });
+
+  // Stem mute buttons
+  document.querySelectorAll('[data-stem-mute]').forEach((btn) => {
+    const key = btn.dataset.stemMute;
+    btn.classList.toggle('active', Boolean(s.stemMutes?.[key]));
   });
 
   // Loop UI
@@ -570,6 +767,8 @@ function renderAllUI() {
     loopEnabled: s.loopEnabled,
     loopStart: s.loopStart,
     loopEnd: s.loopEnd,
+    clickEnabled: s.clickEnabled,
+    songStart: s.songStart,
   });
   waveformView.render();
 
@@ -763,7 +962,12 @@ els.rewindBtn.addEventListener('click', () => {
 els.forwardBtn.addEventListener('click', () => {
   seekTo(audioEngine.getCurrentTime() + 2, { updateAnchor: !audioEngine.playing });
 });
-els.restartBtn.addEventListener('click', () => seekTo(0, { updateAnchor: true }));
+els.restartBtn.addEventListener('click', () => {
+  const sStart = store.state.songStart || 0;
+  const cur = audioEngine.getCurrentTime();
+  const target = sStart > 0.05 && Math.abs(cur - sStart) > 0.3 ? sStart : 0;
+  seekTo(target, { updateAnchor: true });
+});
 
 // Loop
 els.loopToggleBtn.addEventListener('click', () => store.toggleLoop());
@@ -789,13 +993,122 @@ els.zoomOutBtn.addEventListener('click', () => waveformView.zoomBy(1 / 1.5));
 els.zoomFitBtn.addEventListener('click', () => waveformView.zoomToFit());
 els.zoomLoopBtn.addEventListener('click', () => waveformView.zoomToLoop());
 
-// Tempo
+// Tempo & Tempo Click Detection controls
 els.tempoSlider.addEventListener('input', (e) => store.setTempo(Number(e.target.value)));
 els.tempoDownBtn.addEventListener('click', () => store.setTempo(store.state.tempo - 0.01));
 els.tempoUpBtn.addEventListener('click', () => store.setTempo(store.state.tempo + 0.01));
 els.resetTempoBtn.addEventListener('click', () => store.setTempo(1.0));
 document.querySelectorAll('[data-tempo]').forEach((btn) => {
   btn.addEventListener('click', () => store.setTempo(Number(btn.dataset.tempo)));
+});
+
+const tapTimes = [];
+function handleTapTempo() {
+  if (store.state.duration <= 0) return;
+  const now = performance.now();
+  if (tapTimes.length > 0 && now - tapTimes[tapTimes.length - 1] > 2200) {
+    tapTimes.length = 0;
+  }
+  tapTimes.push(now);
+  if (tapTimes.length > 6) tapTimes.shift();
+
+  triggerVisualBeatFlash(true);
+
+  if (tapTimes.length >= 2) {
+    let sumMs = 0;
+    for (let i = 1; i < tapTimes.length; i++) {
+      sumMs += tapTimes[i] - tapTimes[i - 1];
+    }
+    const avgSec = sumMs / ((tapTimes.length - 1) * 1000);
+    if (avgSec > 0.15 && avgSec < 2.2) {
+      // Scale tapped wall-clock BPM back to song-native BPM and anchor on current playback spot
+      const currentSpeed = store.state.tempo || 1.0;
+      const nativeBpm = (60 / avgSec) / currentSpeed;
+      const anchorSec = audioEngine.playing ? Math.max(0, audioEngine.getCurrentTime() - audioEngine.getOutputLatencySec()) : audioEngine.getCurrentTime();
+      store.setTapTempo(nativeBpm, anchorSec);
+      if (tapTimes.length >= 3) {
+        showToast(`Tap tempo: ${Math.round(nativeBpm * currentSpeed)} BPM`);
+      }
+    }
+  }
+}
+
+function handleSetSongStart() {
+  if (store.state.duration <= 0) return;
+  const cur = audioEngine.playing
+    ? Math.max(0, audioEngine.getCurrentTime() - audioEngine.getOutputLatencySec())
+    : audioEngine.getCurrentTime();
+  store.setSongStart(cur);
+  if (anchorMode && anchorTime < cur) {
+    anchorTime = cur;
+    waveformView.setAnchor(anchorTime, anchorMode);
+  }
+  showToast(`Song start set at ${formatTime(store.state.songStart)}`);
+}
+
+let isEditingBpm = false;
+function openInlineBpmEdit() {
+  if (store.state.duration <= 0 || !els.bpmInput || !els.bpmReadout) return;
+  isEditingBpm = true;
+  const baseBpm = getEffectiveGridBpm();
+  els.bpmInput.value = String(baseBpm > 0 ? Math.round(baseBpm * 10) / 10 : 120);
+  els.bpmReadout.hidden = true;
+  els.bpmInput.hidden = false;
+  els.bpmInput.focus();
+  els.bpmInput.select();
+}
+
+function commitInlineBpmEdit(save) {
+  if (!isEditingBpm) return;
+  isEditingBpm = false;
+  const raw = els.bpmInput?.value;
+  if (els.bpmInput) els.bpmInput.hidden = true;
+  if (els.bpmReadout) els.bpmReadout.hidden = false;
+
+  if (!save) return;
+  const parsed = Number(raw);
+  if (Number.isFinite(parsed) && parsed >= 30 && parsed <= 320) {
+    store.setManualBpm(parsed, store.state.songStart || 0);
+    showToast(`Manual BPM: ${Math.round(parsed * 10) / 10} BPM`);
+  }
+}
+
+els.bpmReadout?.addEventListener('click', openInlineBpmEdit);
+els.bpmInput?.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    commitInlineBpmEdit(true);
+  } else if (e.key === 'Escape') {
+    e.preventDefault();
+    commitInlineBpmEdit(false);
+  }
+});
+els.bpmInput?.addEventListener('blur', () => commitInlineBpmEdit(true));
+
+els.clickToggleBtn?.addEventListener('click', () => {
+  store.toggleClick();
+  showToast(store.state.clickEnabled ? 'Tempo click on' : 'Tempo click off');
+});
+els.tapTempoBtn?.addEventListener('click', handleTapTempo);
+els.autoBpmBtn?.addEventListener('click', () => {
+  store.resetBeatOverride();
+  const autoBpm = store.state.detectedBpm || detectedBeatGrid?.bpm || 0;
+  showToast(autoBpm > 0 ? `Auto BPM: ${Math.round(autoBpm)} BPM` : 'Automatic BPM restored');
+});
+els.beatHalfBtn?.addEventListener('click', () => {
+  const cur = store.state.beatMultiplier || 1;
+  const next = cur === 2 ? 1 : 0.5;
+  store.setBeatMultiplier(next);
+});
+els.beatDoubleBtn?.addEventListener('click', () => {
+  const cur = store.state.beatMultiplier || 1;
+  const next = cur === 0.5 ? 1 : 2;
+  store.setBeatMultiplier(next);
+});
+els.setSongStartBtn?.addEventListener('click', handleSetSongStart);
+els.clearSongStartBtn?.addEventListener('click', () => {
+  store.clearSongStart();
+  showToast('Song start reset to 0:00');
 });
 
 // Transposition & Monitoring
@@ -816,6 +1129,11 @@ els.volumeSlider.addEventListener('input', (e) => store.setVolume(Number(e.targe
 
 document.querySelectorAll('[data-channel]').forEach((btn) => {
   btn.addEventListener('click', () => store.setChannelMode(btn.dataset.channel));
+});
+
+// Stem isolator mute toggles
+document.querySelectorAll('[data-stem-mute]').forEach((btn) => {
+  btn.addEventListener('click', () => store.toggleStemMute(btn.dataset.stemMute));
 });
 
 // Parametric EQ controls
@@ -1052,6 +1370,16 @@ window.addEventListener('keydown', (e) => {
     e.preventDefault();
     const m = store.addMarker(audioEngine.getCurrentTime());
     if (m) showToast(`Marked "${m.label}"`);
+  } else if (e.key === 'k' || e.key === 'K') {
+    e.preventDefault();
+    store.toggleClick();
+    showToast(store.state.clickEnabled ? 'Tempo click on' : 'Tempo click off');
+  } else if (e.key === 't' || e.key === 'T') {
+    e.preventDefault();
+    handleTapTempo();
+  } else if (e.key === 's' || e.key === 'S') {
+    e.preventDefault();
+    handleSetSongStart();
   } else if (e.key === 'l' || e.key === 'L') {
     e.preventDefault();
     store.toggleLoop();

@@ -11,6 +11,15 @@ function cloneDefaultEqBands() {
   return DEFAULT_EQ_BANDS.map((b) => ({ ...b }));
 }
 
+function sanitizeStemMutes(raw) {
+  return {
+    drums: Boolean(raw?.drums),
+    other: Boolean(raw?.other),
+    bass: Boolean(raw?.bass),
+    vocals: Boolean(raw?.vocals),
+  };
+}
+
 function sanitizeEqBands(rawBands) {
   const base = cloneDefaultEqBands();
   if (!Array.isArray(rawBands)) return base;
@@ -52,6 +61,14 @@ export class SessionStore {
 
       eqEnabled: true,
       eqBands: cloneDefaultEqBands(),
+      stemMutes: { drums: false, other: false, bass: false, vocals: false },
+
+      clickEnabled: false,
+      detectedBpm: 0,
+      beatMultiplier: 1,
+      customBpm: null,
+      customBeatAnchor: 0,
+      songStart: 0,
 
       markers: [],
       nextMarkerNum: 1,
@@ -83,6 +100,12 @@ export class SessionStore {
         loopEnd: this.state.loopEnd,
         eqEnabled: this.state.eqEnabled,
         eqBands: this.state.eqBands,
+        stemMutes: this.state.stemMutes,
+        clickEnabled: this.state.clickEnabled,
+        beatMultiplier: this.state.beatMultiplier,
+        customBpm: this.state.customBpm,
+        customBeatAnchor: this.state.customBeatAnchor,
+        songStart: this.state.songStart,
         markers: this.state.markers,
         nextMarkerNum: this.state.nextMarkerNum,
       };
@@ -114,6 +137,13 @@ export class SessionStore {
     this.state.loopEnd = duration;
     this.state.eqEnabled = true;
     this.state.eqBands = cloneDefaultEqBands();
+    this.state.stemMutes = { drums: false, other: false, bass: false, vocals: false };
+    this.state.clickEnabled = false;
+    this.state.detectedBpm = 0;
+    this.state.beatMultiplier = 1;
+    this.state.customBpm = null;
+    this.state.customBeatAnchor = 0;
+    this.state.songStart = 0;
     this.state.markers = [];
     this.state.nextMarkerNum = 1;
 
@@ -132,6 +162,20 @@ export class SessionStore {
           this.state.loopEnd = clamp(saved.loopEnd ?? duration, 0, duration);
           if (typeof saved.eqEnabled === 'boolean') this.state.eqEnabled = saved.eqEnabled;
           if (Array.isArray(saved.eqBands)) this.state.eqBands = sanitizeEqBands(saved.eqBands);
+          if (saved.stemMutes) this.state.stemMutes = sanitizeStemMutes(saved.stemMutes);
+          if (typeof saved.clickEnabled === 'boolean') this.state.clickEnabled = saved.clickEnabled;
+          if (saved.beatMultiplier === 0.5 || saved.beatMultiplier === 1 || saved.beatMultiplier === 2) {
+            this.state.beatMultiplier = saved.beatMultiplier;
+          }
+          if (typeof saved.customBpm === 'number' && saved.customBpm >= 30 && saved.customBpm <= 320) {
+            this.state.customBpm = saved.customBpm;
+          }
+          if (typeof saved.customBeatAnchor === 'number' && saved.customBeatAnchor >= 0) {
+            this.state.customBeatAnchor = saved.customBeatAnchor;
+          }
+          if (typeof saved.songStart === 'number' && saved.songStart >= 0) {
+            this.state.songStart = clamp(saved.songStart, 0, Math.max(0, duration - 0.5));
+          }
           if (Array.isArray(saved.markers)) {
             this.state.markers = saved.markers
               .filter((m) => typeof m.time === 'number')
@@ -198,6 +242,71 @@ export class SessionStore {
     this.state.eqBands = cloneDefaultEqBands();
     this._persist();
     this.emit('eq');
+  }
+
+  toggleStemMute(stemKey) {
+    if (!Object.prototype.hasOwnProperty.call(this.state.stemMutes, stemKey)) return;
+    this.state.stemMutes[stemKey] = !this.state.stemMutes[stemKey];
+    this._persist();
+    this.emit('stemMutes');
+  }
+
+  setDetectedTempo(bpm) {
+    this.state.detectedBpm = bpm > 0 ? Math.round(bpm * 10) / 10 : 0;
+    this.emit('beatGrid');
+  }
+
+  toggleClick() {
+    this.state.clickEnabled = !this.state.clickEnabled;
+    this._persist();
+    this.emit('click');
+  }
+
+  setBeatMultiplier(mult) {
+    if (mult !== 0.5 && mult !== 1 && mult !== 2) return;
+    this.state.beatMultiplier = mult;
+    this._persist();
+    this.emit('beatGrid');
+  }
+
+  setTapTempo(bpm, anchorSec = 0) {
+    this.state.customBpm = Math.round(clamp(bpm, 30, 320) * 10) / 10;
+    this.state.customBeatAnchor = Math.max(this.state.songStart || 0, Number(anchorSec) || 0);
+    this.state.beatMultiplier = 1;
+    this._persist();
+    this.emit('beatGrid');
+  }
+
+  setManualBpm(bpm, anchorSec = this.state.songStart || 0) {
+    this.state.customBpm = Math.round(clamp(bpm, 30, 320) * 10) / 10;
+    this.state.customBeatAnchor = Math.max(this.state.songStart || 0, Number(anchorSec) || 0);
+    this.state.beatMultiplier = 1;
+    this._persist();
+    this.emit('beatGrid');
+  }
+
+  setSongStart(timeSec) {
+    const dur = this.state.duration;
+    if (dur <= 0) return;
+    const clamped = clamp(Number(timeSec) || 0, 0, Math.max(0, dur - 0.5));
+    this.state.songStart = Math.round(clamped * 1000) / 1000;
+    if (this.state.customBpm) {
+      this.state.customBeatAnchor = this.state.songStart;
+    }
+    this._persist();
+    this.emit('songStart');
+  }
+
+  clearSongStart() {
+    this.setSongStart(0);
+  }
+
+  resetBeatOverride() {
+    this.state.customBpm = null;
+    this.state.customBeatAnchor = this.state.songStart || 0;
+    this.state.beatMultiplier = 1;
+    this._persist();
+    this.emit('beatGrid');
   }
 
   setVolume(vol) {
@@ -320,6 +429,12 @@ export class SessionStore {
         loopEnd: this.state.loopEnd,
         eqEnabled: this.state.eqEnabled,
         eqBands: this.state.eqBands,
+        stemMutes: this.state.stemMutes,
+        clickEnabled: this.state.clickEnabled,
+        beatMultiplier: this.state.beatMultiplier,
+        customBpm: this.state.customBpm,
+        customBeatAnchor: this.state.customBeatAnchor,
+        songStart: this.state.songStart,
         markers: this.state.markers,
       },
       null,
@@ -341,6 +456,23 @@ export class SessionStore {
     if (typeof data.loopEnd === 'number') this.state.loopEnd = clamp(data.loopEnd, 0, dur);
     if (typeof data.eqEnabled === 'boolean') this.state.eqEnabled = data.eqEnabled;
     if (Array.isArray(data.eqBands)) this.state.eqBands = sanitizeEqBands(data.eqBands);
+    if (data.stemMutes) this.state.stemMutes = sanitizeStemMutes(data.stemMutes);
+    if (typeof data.clickEnabled === 'boolean') this.state.clickEnabled = data.clickEnabled;
+    if (data.beatMultiplier === 0.5 || data.beatMultiplier === 1 || data.beatMultiplier === 2) {
+      this.state.beatMultiplier = data.beatMultiplier;
+    }
+    this.state.customBpm =
+      typeof data.customBpm === 'number' && data.customBpm >= 30 && data.customBpm <= 320
+        ? data.customBpm
+        : null;
+    this.state.customBeatAnchor =
+      typeof data.customBeatAnchor === 'number' && data.customBeatAnchor >= 0
+        ? data.customBeatAnchor
+        : 0;
+    this.state.songStart =
+      typeof data.songStart === 'number' && data.songStart >= 0
+        ? clamp(data.songStart, 0, Math.max(0, dur - 0.5))
+        : 0;
     if (Array.isArray(data.markers)) {
       this.state.markers = data.markers
         .filter((m) => typeof m.time === 'number')
