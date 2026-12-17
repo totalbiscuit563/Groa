@@ -1,0 +1,12 @@
+{
+  "name": "groa-ethereal-transcription",
+  "version": "1.0.0",
+  "description": "Groa — Ethereal music & video transcription studio with independent tempo, transposition, waveform markers, and seamless looping.",
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs",
+    "build:exe": "node scripts/build-exe.mjs",
+    "test": "node --test tests"
+  },
+  "license": "MIT"
+}

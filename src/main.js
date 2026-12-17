@@ -1,0 +1,763 @@
+import { AudioEngine } from './audio/audio-engine.js';
+import { SessionStore } from './state/session-store.js';
+import { WaveformView } from './waveform/waveform-view.js';
+import { VideoStage } from './ui/video-stage.js';
+import { DragLayoutManager } from './ui/drag-layout.js';
+import { VibeArtController } from './ui/vibe-art.js';
+import { createSereneSampleBuffer } from './utils/demo-generator.js';
+import { formatTime, formatTranspositionLabel, isVideoFile } from './utils/format.js';
+
+const audioEngine = new AudioEngine();
+const store = new SessionStore();
+
+// DOM references
+const els = {
+  dropVeil: document.getElementById('dropVeil'),
+  fileInput: document.getElementById('fileInput'),
+  importInput: document.getElementById('importInput'),
+  openFileBtn: document.getElementById('openFileBtn'),
+  demoBtn: document.getElementById('demoBtn'),
+  portalRail: document.getElementById('portalRail'),
+  collapseRailBtn: document.getElementById('collapseRailBtn'),
+  freeDragBtn: document.getElementById('freeDragBtn'),
+  resetLayoutBtn: document.getElementById('resetLayoutBtn'),
+  exportBtn: document.getElementById('exportBtn'),
+  importBtn: document.getElementById('importBtn'),
+  themeToggleBtn: document.getElementById('themeToggleBtn'),
+  themeIcon: document.getElementById('themeIcon'),
+  themeLabel: document.getElementById('themeLabel'),
+  shortcutsBtn: document.getElementById('shortcutsBtn'),
+  shortcutsModal: document.getElementById('shortcutsModal'),
+  closeShortcutsBtn: document.getElementById('closeShortcutsBtn'),
+
+  welcomeView: document.getElementById('welcomeView'),
+  welcomeOpenBtn: document.getElementById('welcomeOpenBtn'),
+  welcomeDemoBtn: document.getElementById('welcomeDemoBtn'),
+  studioView: document.getElementById('studioView'),
+  studioGrid: document.getElementById('studioGrid'),
+
+  trackPill: document.getElementById('trackPill'),
+  trackTitle: document.getElementById('trackTitle'),
+  trackMeta: document.getElementById('trackMeta'),
+
+  videoStage: document.getElementById('videoStage'),
+  videoEl: document.getElementById('videoEl'),
+  videoSyncBadge: document.getElementById('videoSyncBadge'),
+
+  waveformCanvas: document.getElementById('waveformCanvas'),
+  overviewCanvas: document.getElementById('overviewCanvas'),
+  floatingRename: document.getElementById('floatingRename'),
+  floatingRenameInput: document.getElementById('floatingRenameInput'),
+
+  zoomOutBtn: document.getElementById('zoomOutBtn'),
+  zoomInBtn: document.getElementById('zoomInBtn'),
+  zoomLoopBtn: document.getElementById('zoomLoopBtn'),
+  zoomFitBtn: document.getElementById('zoomFitBtn'),
+  zoomReadout: document.getElementById('zoomReadout'),
+
+  currentTimeEl: document.getElementById('currentTimeEl'),
+  totalTimeEl: document.getElementById('totalTimeEl'),
+  playPauseBtn: document.getElementById('playPauseBtn'),
+  playIcon: document.getElementById('playIcon'),
+  rewindBtn: document.getElementById('rewindBtn'),
+  forwardBtn: document.getElementById('forwardBtn'),
+  restartBtn: document.getElementById('restartBtn'),
+
+  loopToggleBtn: document.getElementById('loopToggleBtn'),
+  anchorModeBtn: document.getElementById('anchorModeBtn'),
+  anchorModeLabel: document.getElementById('anchorModeLabel'),
+  setLoopInBtn: document.getElementById('setLoopInBtn'),
+  setLoopOutBtn: document.getElementById('setLoopOutBtn'),
+  clearLoopBtn: document.getElementById('clearLoopBtn'),
+  loopSpanReadout: document.getElementById('loopSpanReadout'),
+
+  tempoReadout: document.getElementById('tempoReadout'),
+  tempoPct: document.getElementById('tempoPct'),
+  tempoSlider: document.getElementById('tempoSlider'),
+  tempoDownBtn: document.getElementById('tempoDownBtn'),
+  tempoUpBtn: document.getElementById('tempoUpBtn'),
+  resetTempoBtn: document.getElementById('resetTempoBtn'),
+
+  pitchReadout: document.getElementById('pitchReadout'),
+  pitchSubReadout: document.getElementById('pitchSubReadout'),
+  semiSlider: document.getElementById('semiSlider'),
+  semiDownBtn: document.getElementById('semiDownBtn'),
+  semiUpBtn: document.getElementById('semiUpBtn'),
+  centsSlider: document.getElementById('centsSlider'),
+  centsReadout: document.getElementById('centsReadout'),
+  resetPitchBtn: document.getElementById('resetPitchBtn'),
+  volumeSlider: document.getElementById('volumeSlider'),
+
+  addMarkerBtn: document.getElementById('addMarkerBtn'),
+  markerCountBadge: document.getElementById('markerCountBadge'),
+  markersEmpty: document.getElementById('markersEmpty'),
+  markersList: document.getElementById('markersList'),
+  wireframeCanvas: document.getElementById('wireframeCanvas'),
+  halftoneEyeCanvas: document.getElementById('halftoneEyeCanvas'),
+  toast: document.getElementById('toast'),
+};
+
+const dragLayout = new DragLayoutManager({
+  container: els.studioGrid,
+  freeModeBtn: els.freeDragBtn,
+  resetBtn: els.resetLayoutBtn,
+  onLayoutChange: () => {
+    waveformView.render();
+  },
+});
+
+const vibeArt = new VibeArtController({
+  wireframeCanvas: els.wireframeCanvas,
+  halftoneCanvas: els.halftoneEyeCanvas,
+});
+
+const videoStage = new VideoStage({
+  container: els.videoStage,
+  video: els.videoEl,
+  syncBadge: els.videoSyncBadge,
+});
+
+const waveformView = new WaveformView({
+  mainCanvas: els.waveformCanvas,
+  overviewCanvas: els.overviewCanvas,
+  callbacks: {
+    onSeek: (timeSec) => seekTo(timeSec, { updateAnchor: true }),
+    onSetLoop: (startSec, endSec, enabled) => {
+      store.setLoop(startSec, endSec, enabled);
+      if (anchorTime < startSec || anchorTime >= endSec) {
+        anchorTime = startSec;
+        waveformView.setAnchor(anchorTime, anchorMode);
+      }
+    },
+    onAddMarker: (timeSec) => {
+      const m = store.addMarker(timeSec);
+      if (m) showToast(`Marked "${m.label}" at ${formatTime(m.time)}`);
+    },
+    onMoveMarker: (id, timeSec) => store.moveMarker(id, timeSec),
+    onRequestRenameMarker: (id) => openFloatingMarkerRename(id),
+    onZoomChange: (zoom) => {
+      els.zoomReadout.textContent = `${zoom.toFixed(1)}×`;
+    },
+  },
+});
+
+let toastTimer = null;
+function showToast(text) {
+  els.toast.textContent = text;
+  els.toast.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    els.toast.hidden = true;
+  }, 2400);
+}
+
+// --- Media Loading ---
+async function handleMediaFile(file) {
+  if (!file) return;
+  try {
+    showToast(`Decoding ${file.name}…`);
+    const isVideo = isVideoFile(file);
+    const decoded = await audioEngine.decodeFile(file);
+
+    if (isVideo) {
+      videoStage.loadFile(file);
+    } else {
+      videoStage.clear();
+    }
+
+    store.loadTrack({
+      fileName: file.name,
+      fileSize: file.size,
+      duration: decoded.duration,
+      sampleRate: decoded.sampleRate,
+      channels: decoded.channels,
+      isVideo,
+      isDemo: false,
+    });
+
+    activateStudioWithTrack(decoded);
+    showToast(isVideo ? 'Video & waveform synchronized' : 'Audio ready for transcription');
+  } catch (err) {
+    console.error(err);
+    showToast(`Unable to decode "${file.name}" — try MP3, WAV, M4A, MP4, or WEBM`);
+  }
+}
+
+async function loadDemoSample() {
+  try {
+    await audioEngine.ensureInitialized();
+    const { audioBuffer, suggestedMarkers } = createSereneSampleBuffer(audioEngine.ctx);
+    const decoded = audioEngine.loadAudioBuffer(audioBuffer);
+    videoStage.clear();
+
+    store.loadTrack({
+      fileName: 'Aether Etude in E♭ (Sample)',
+      fileSize: 0,
+      duration: decoded.duration,
+      sampleRate: decoded.sampleRate,
+      channels: decoded.channels,
+      isVideo: false,
+      isDemo: true,
+      initialMarkers: suggestedMarkers,
+    });
+
+    activateStudioWithTrack(decoded);
+    showToast('Loaded serene sample — press Space to listen');
+  } catch (err) {
+    console.error(err);
+    showToast('Could not initialize Web Audio sample');
+  }
+}
+
+function activateStudioWithTrack(decoded) {
+  els.welcomeView.hidden = true;
+  els.studioView.hidden = false;
+  els.trackPill.hidden = false;
+  els.freeDragBtn.hidden = false;
+  els.resetLayoutBtn.hidden = false;
+  els.exportBtn.hidden = false;
+  els.importBtn.hidden = false;
+  dragLayout.refreshFreeBounds();
+
+  const s = store.state;
+  els.trackTitle.textContent = s.fileName;
+  els.trackMeta.textContent = `${formatTime(s.duration, false)} · ${(s.sampleRate / 1000).toFixed(1)} kHz`;
+  els.totalTimeEl.textContent = formatTime(s.duration);
+  els.currentTimeEl.textContent = formatTime(0);
+  els.zoomReadout.textContent = '1.0×';
+  anchorTime = 0;
+
+  waveformView.setTrack({
+    duration: decoded.duration,
+    sampleRate: decoded.sampleRate,
+    finePeaks: decoded.finePeaks,
+    overviewPeaks: decoded.overviewPeaks,
+  });
+  waveformView.setAnchor(anchorTime, anchorMode);
+
+  syncAudioEngineFromStore();
+  renderAllUI();
+}
+
+// --- Anchor / Return-to-Start Playback State ---
+let anchorTime = 0;
+let anchorMode = true;
+try {
+  anchorMode = localStorage.getItem('groa.anchorMode') !== 'resume';
+} catch {
+  anchorMode = true;
+}
+
+function updateAnchorUI() {
+  if (els.anchorModeBtn) els.anchorModeBtn.classList.toggle('active', anchorMode);
+  if (els.anchorModeLabel) els.anchorModeLabel.textContent = anchorMode ? 'Anchor' : 'Resume';
+  waveformView.setAnchor(anchorTime, anchorMode);
+}
+
+function toggleAnchorMode() {
+  anchorMode = !anchorMode;
+  if (anchorMode && !audioEngine.playing && store.state.duration > 0) {
+    anchorTime = audioEngine.getCurrentTime();
+  }
+  try {
+    localStorage.setItem('groa.anchorMode', anchorMode ? 'anchor' : 'resume');
+  } catch {}
+  updateAnchorUI();
+  waveformView.render();
+  showToast(anchorMode ? 'Anchor mode: Play returns to start spot' : 'Resume mode: Play continues where paused');
+}
+updateAnchorUI();
+
+function syncAudioEngineFromStore() {
+  const s = store.state;
+  audioEngine.setTempo(s.tempo);
+  audioEngine.setTransposition(s.semitones, s.cents);
+  audioEngine.setChannelMode(s.channelMode);
+  audioEngine.setVolume(s.volume);
+  audioEngine.setLoop(s.loopEnabled && s.hasLoopSelection, s.loopStart, s.loopEnd);
+  videoStage.setTempo(s.tempo);
+  vibeArt.setPlayback(audioEngine.playing, s.tempo);
+}
+
+// --- Playback & Sync ---
+async function togglePlayPause() {
+  if (store.state.duration <= 0) return;
+  if (audioEngine.playing) {
+    audioEngine.pause();
+    videoStage.pause(audioEngine.getCurrentTime());
+  } else {
+    if (anchorMode) {
+      seekTo(anchorTime, { updateAnchor: false });
+    }
+    await audioEngine.play();
+    videoStage.play(audioEngine.getCurrentTime(), store.state.tempo);
+  }
+  vibeArt.setPlayback(audioEngine.playing, store.state.tempo);
+  updatePlayButtonUI();
+}
+
+function seekTo(seconds, { updateAnchor = true } = {}) {
+  if (store.state.duration <= 0) return;
+  const clamped = Math.max(0, Math.min(store.state.duration, seconds));
+  if (updateAnchor) {
+    anchorTime = clamped;
+    waveformView.setAnchor(anchorTime, anchorMode);
+  }
+  audioEngine.seek(clamped);
+  const t = audioEngine.getCurrentTime();
+  videoStage.snapTo(t);
+  els.currentTimeEl.textContent = formatTime(t);
+  waveformView.setPlayhead(t);
+  waveformView.render();
+}
+
+audioEngine.onLoopWrap = (timeSec) => {
+  videoStage.snapTo(timeSec);
+};
+
+audioEngine.onEnded = () => {
+  videoStage.pause(store.state.duration);
+  vibeArt.setPlayback(false, store.state.tempo);
+  updatePlayButtonUI();
+};
+
+// 60fps animation loop for silky playhead + video drift check
+function animationLoop() {
+  if (store.state.duration > 0) {
+    const t = audioEngine.getCurrentTime();
+    if (audioEngine.playing) {
+      els.currentTimeEl.textContent = formatTime(t);
+      waveformView.setPlayhead(t);
+      waveformView.render();
+      videoStage.syncTick(t, true, store.state.tempo);
+    } else {
+      videoStage.syncTick(t, false, store.state.tempo);
+    }
+  }
+  requestAnimationFrame(animationLoop);
+}
+requestAnimationFrame(animationLoop);
+
+// --- Floating Canvas Marker Rename ---
+let activeFloatingMarkerId = null;
+function openFloatingMarkerRename(markerId) {
+  const m = store.state.markers.find((x) => x.id === markerId);
+  if (!m) return;
+  const rect = waveformView.markerRects.find((r) => r.id === markerId);
+  if (!rect) return;
+  activeFloatingMarkerId = markerId;
+  els.floatingRename.style.left = `${rect.x + rect.w / 2}px`;
+  els.floatingRenameInput.value = m.label;
+  els.floatingRename.hidden = false;
+  els.floatingRenameInput.focus();
+  els.floatingRenameInput.select();
+}
+
+function commitFloatingRename(save) {
+  if (!activeFloatingMarkerId) return;
+  if (save) {
+    store.renameMarker(activeFloatingMarkerId, els.floatingRenameInput.value);
+  }
+  activeFloatingMarkerId = null;
+  els.floatingRename.hidden = true;
+}
+
+els.floatingRenameInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    commitFloatingRename(true);
+  } else if (e.key === 'Escape') {
+    e.preventDefault();
+    commitFloatingRename(false);
+  }
+});
+els.floatingRenameInput.addEventListener('blur', () => commitFloatingRename(true));
+
+// --- UI Rendering ---
+store.subscribe((_state, reason) => {
+  syncAudioEngineFromStore();
+  renderAllUI(reason);
+});
+
+function updatePlayButtonUI() {
+  const isPlaying = audioEngine.playing;
+  els.playPauseBtn.classList.toggle('playing', isPlaying);
+  els.playIcon.textContent = isPlaying ? '❚❚' : '▶';
+}
+
+function renderAllUI() {
+  const s = store.state;
+  updatePlayButtonUI();
+
+  // Tempo UI
+  els.tempoSlider.value = String(s.tempo);
+  els.tempoReadout.textContent = `${s.tempo.toFixed(2)}×`;
+  els.tempoPct.textContent = `${Math.round(s.tempo * 100)}%`;
+  document.querySelectorAll('[data-tempo]').forEach((btn) => {
+    const val = Number(btn.dataset.tempo);
+    btn.classList.toggle('active', Math.abs(val - s.tempo) < 0.005);
+  });
+
+  // Transposition UI
+  els.semiSlider.value = String(s.semitones);
+  els.centsSlider.value = String(s.cents);
+  const signS = s.semitones > 0 ? `+${s.semitones}` : `${s.semitones}`;
+  els.pitchReadout.textContent = `${signS} st`;
+  els.pitchSubReadout.textContent = formatTranspositionLabel(s.semitones, s.cents);
+  els.centsReadout.textContent = s.cents > 0 ? `+${s.cents}¢` : `${s.cents}¢`;
+
+  // Channel mode pills
+  document.querySelectorAll('[data-channel]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.channel === s.channelMode);
+  });
+
+  // Loop UI
+  els.loopToggleBtn.classList.toggle('active', s.loopEnabled && s.hasLoopSelection);
+  if (s.hasLoopSelection) {
+    const len = Math.max(0, s.loopEnd - s.loopStart);
+    els.loopSpanReadout.textContent = `${formatTime(s.loopStart)} → ${formatTime(s.loopEnd)} (${len.toFixed(1)}s)`;
+  } else {
+    els.loopSpanReadout.textContent = 'No loop';
+  }
+
+  // Sync waveform canvas state
+  waveformView.syncState({
+    currentTime: audioEngine.getCurrentTime(),
+    anchorTime,
+    anchorEnabled: anchorMode,
+    markers: s.markers,
+    hasLoopSelection: s.hasLoopSelection,
+    loopEnabled: s.loopEnabled,
+    loopStart: s.loopStart,
+    loopEnd: s.loopEnd,
+  });
+  waveformView.render();
+
+  renderMarkersList();
+}
+
+function renderMarkersList() {
+  const markers = store.state.markers;
+  els.markerCountBadge.textContent = String(markers.length);
+  els.markersEmpty.hidden = markers.length > 0;
+  els.markersList.innerHTML = '';
+
+  markers.forEach((m, index) => {
+    const li = document.createElement('li');
+    li.className = 'marker-item';
+
+    const idxBadge = document.createElement('span');
+    idxBadge.className = 'marker-index';
+    idxBadge.textContent = index < 9 ? String(index + 1) : '•';
+
+    const timeBtn = document.createElement('button');
+    timeBtn.type = 'button';
+    timeBtn.className = 'marker-time-btn';
+    timeBtn.textContent = formatTime(m.time);
+    timeBtn.title = 'Jump to marker';
+    timeBtn.addEventListener('click', () => seekTo(m.time));
+
+    const labelInput = document.createElement('input');
+    labelInput.type = 'text';
+    labelInput.className = 'marker-label-input';
+    labelInput.value = m.label;
+    labelInput.maxLength = 48;
+    labelInput.setAttribute('aria-label', `Marker ${index + 1} name`);
+
+    const commitRename = () => {
+      if (labelInput.value.trim() && labelInput.value.trim() !== m.label) {
+        store.renameMarker(m.id, labelInput.value);
+      } else {
+        labelInput.value = m.label;
+      }
+    };
+    labelInput.addEventListener('blur', commitRename);
+    labelInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        labelInput.blur();
+      } else if (e.key === 'Escape') {
+        labelInput.value = m.label;
+        labelInput.blur();
+      }
+    });
+
+    const loopSecBtn = document.createElement('button');
+    loopSecBtn.type = 'button';
+    loopSecBtn.className = 'marker-action-btn';
+    loopSecBtn.textContent = 'Loop';
+    loopSecBtn.title = 'Loop from this marker to the next marker';
+    loopSecBtn.addEventListener('click', () => {
+      const bounds = store.getMarkerSectionBounds(m.id);
+      if (bounds) {
+        store.setLoop(bounds.start, bounds.end, true);
+        seekTo(bounds.start);
+        showToast(`Looping "${m.label}"`);
+      }
+    });
+
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'marker-delete-btn';
+    delBtn.textContent = '×';
+    delBtn.title = 'Remove marker';
+    delBtn.addEventListener('click', () => store.deleteMarker(m.id));
+
+    li.append(idxBadge, timeBtn, labelInput, loopSecBtn, delBtn);
+    els.markersList.appendChild(li);
+  });
+}
+
+// --- Theme Management (Dark mode default) ---
+function applyTheme(theme) {
+  const resolved = theme === 'light' ? 'light' : 'dark';
+  document.documentElement.setAttribute('data-theme', resolved);
+  try {
+    localStorage.setItem('groa.theme', resolved);
+  } catch {
+    // Ignore storage issues
+  }
+  if (els.themeIcon) els.themeIcon.textContent = resolved === 'dark' ? '☾' : '☀';
+  if (els.themeLabel) els.themeLabel.textContent = resolved === 'dark' ? 'Dark' : 'Light';
+  waveformView.setTheme(resolved);
+  vibeArt.setTheme(resolved);
+}
+
+applyTheme(document.documentElement.getAttribute('data-theme') || 'dark');
+els.themeToggleBtn.addEventListener('click', () => {
+  const current = document.documentElement.getAttribute('data-theme');
+  applyTheme(current === 'dark' ? 'light' : 'dark');
+});
+
+// --- Sidebar Rail Collapse (Nous Portal style) ---
+try {
+  if (localStorage.getItem('groa.railCollapsed') === '1') {
+    els.portalRail?.classList.add('is-collapsed');
+    els.collapseRailBtn?.setAttribute('aria-expanded', 'false');
+  }
+} catch {}
+
+els.collapseRailBtn?.addEventListener('click', () => {
+  if (!els.portalRail) return;
+  const collapsed = els.portalRail.classList.toggle('is-collapsed');
+  els.collapseRailBtn.setAttribute('aria-expanded', String(!collapsed));
+  try {
+    localStorage.setItem('groa.railCollapsed', collapsed ? '1' : '0');
+  } catch {}
+  setTimeout(() => waveformView.render(), 220);
+});
+
+// --- Event Bindings ---
+const openPicker = () => els.fileInput.click();
+els.openFileBtn.addEventListener('click', openPicker);
+els.welcomeOpenBtn.addEventListener('click', openPicker);
+els.fileInput.addEventListener('change', (e) => {
+  const file = e.target.files?.[0];
+  if (file) handleMediaFile(file);
+  els.fileInput.value = '';
+});
+
+els.demoBtn.addEventListener('click', loadDemoSample);
+els.welcomeDemoBtn.addEventListener('click', loadDemoSample);
+
+// Drag and drop anywhere on page
+let dragDepth = 0;
+window.addEventListener('dragenter', (e) => {
+  e.preventDefault();
+  dragDepth++;
+  els.dropVeil.hidden = false;
+});
+window.addEventListener('dragover', (e) => {
+  e.preventDefault();
+});
+window.addEventListener('dragleave', (e) => {
+  e.preventDefault();
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0) els.dropVeil.hidden = true;
+});
+window.addEventListener('drop', (e) => {
+  e.preventDefault();
+  dragDepth = 0;
+  els.dropVeil.hidden = true;
+  const file = e.dataTransfer?.files?.[0];
+  if (file) handleMediaFile(file);
+});
+
+// Transport
+els.playPauseBtn.addEventListener('click', togglePlayPause);
+els.anchorModeBtn.addEventListener('click', toggleAnchorMode);
+els.rewindBtn.addEventListener('click', () => {
+  seekTo(audioEngine.getCurrentTime() - 2, { updateAnchor: !audioEngine.playing });
+});
+els.forwardBtn.addEventListener('click', () => {
+  seekTo(audioEngine.getCurrentTime() + 2, { updateAnchor: !audioEngine.playing });
+});
+els.restartBtn.addEventListener('click', () => seekTo(0, { updateAnchor: true }));
+
+// Loop
+els.loopToggleBtn.addEventListener('click', () => store.toggleLoop());
+els.setLoopInBtn.addEventListener('click', () => {
+  const t = audioEngine.getCurrentTime();
+  const end = store.state.hasLoopSelection && store.state.loopEnd > t + 0.1
+    ? store.state.loopEnd
+    : store.state.duration;
+  store.setLoop(t, end, true);
+});
+els.setLoopOutBtn.addEventListener('click', () => {
+  const t = audioEngine.getCurrentTime();
+  const start = store.state.hasLoopSelection && store.state.loopStart < t - 0.1
+    ? store.state.loopStart
+    : 0;
+  store.setLoop(start, t, true);
+});
+els.clearLoopBtn.addEventListener('click', () => store.clearLoop());
+
+// Zoom
+els.zoomInBtn.addEventListener('click', () => waveformView.zoomBy(1.5));
+els.zoomOutBtn.addEventListener('click', () => waveformView.zoomBy(1 / 1.5));
+els.zoomFitBtn.addEventListener('click', () => waveformView.zoomToFit());
+els.zoomLoopBtn.addEventListener('click', () => waveformView.zoomToLoop());
+
+// Tempo
+els.tempoSlider.addEventListener('input', (e) => store.setTempo(Number(e.target.value)));
+els.tempoDownBtn.addEventListener('click', () => store.setTempo(store.state.tempo - 0.05));
+els.tempoUpBtn.addEventListener('click', () => store.setTempo(store.state.tempo + 0.05));
+els.resetTempoBtn.addEventListener('click', () => store.setTempo(1.0));
+document.querySelectorAll('[data-tempo]').forEach((btn) => {
+  btn.addEventListener('click', () => store.setTempo(Number(btn.dataset.tempo)));
+});
+
+// Transposition & Monitoring
+els.semiSlider.addEventListener('input', (e) => {
+  store.setTransposition(Number(e.target.value), store.state.cents);
+});
+els.semiDownBtn.addEventListener('click', () => {
+  store.setTransposition(store.state.semitones - 1, store.state.cents);
+});
+els.semiUpBtn.addEventListener('click', () => {
+  store.setTransposition(store.state.semitones + 1, store.state.cents);
+});
+els.centsSlider.addEventListener('input', (e) => {
+  store.setTransposition(store.state.semitones, Number(e.target.value));
+});
+els.resetPitchBtn.addEventListener('click', () => store.setTransposition(0, 0));
+els.volumeSlider.addEventListener('input', (e) => store.setVolume(Number(e.target.value)));
+
+document.querySelectorAll('[data-channel]').forEach((btn) => {
+  btn.addEventListener('click', () => store.setChannelMode(btn.dataset.channel));
+});
+
+// Video layout toggles
+document.querySelectorAll('[data-video-layout]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const mode = btn.dataset.videoLayout;
+    videoStage.setLayout(mode);
+    document.querySelectorAll('[data-video-layout]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.videoLayout === mode);
+    });
+  });
+});
+
+// Markers
+els.addMarkerBtn.addEventListener('click', () => {
+  const m = store.addMarker(audioEngine.getCurrentTime());
+  if (m) showToast(`Marked "${m.label}"`);
+});
+
+// Export / Import session JSON
+els.exportBtn.addEventListener('click', () => {
+  const json = store.exportJSON();
+  const blob = new Blob([json], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `${store.state.fileName || 'groa-session'}.groa.json`;
+  a.click();
+  URL.revokeObjectURL(url);
+  showToast('Exported markers & loop settings');
+});
+
+els.importBtn.addEventListener('click', () => els.importInput.click());
+els.importInput.addEventListener('change', async (e) => {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  try {
+    const text = await file.text();
+    store.importJSON(text);
+    showToast('Imported session markers & loop');
+  } catch {
+    showToast('Invalid session JSON file');
+  }
+  els.importInput.value = '';
+});
+
+// Shortcuts modal
+els.shortcutsBtn.addEventListener('click', () => {
+  els.shortcutsModal.hidden = false;
+});
+els.closeShortcutsBtn.addEventListener('click', () => {
+  els.shortcutsModal.hidden = true;
+});
+els.shortcutsModal.addEventListener('click', (e) => {
+  if (e.target === els.shortcutsModal) els.shortcutsModal.hidden = true;
+});
+
+// Keyboard shortcuts
+window.addEventListener('keydown', (e) => {
+  const tag = document.activeElement?.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+
+  if (e.key === '?' || (e.key === '/' && e.shiftKey)) {
+    e.preventDefault();
+    els.shortcutsModal.hidden = !els.shortcutsModal.hidden;
+    return;
+  }
+  if (e.key === 'Escape' && !els.shortcutsModal.hidden) {
+    els.shortcutsModal.hidden = true;
+    return;
+  }
+  if (store.state.duration <= 0) return;
+
+  if (e.code === 'Space') {
+    e.preventDefault();
+    togglePlayPause();
+  } else if (e.key === 'r' || e.key === 'R') {
+    e.preventDefault();
+    toggleAnchorMode();
+  } else if (e.key === 'ArrowLeft') {
+    e.preventDefault();
+    seekTo(audioEngine.getCurrentTime() - (e.shiftKey ? 0.25 : 2), { updateAnchor: !audioEngine.playing });
+  } else if (e.key === 'ArrowRight') {
+    e.preventDefault();
+    seekTo(audioEngine.getCurrentTime() + (e.shiftKey ? 0.25 : 2), { updateAnchor: !audioEngine.playing });
+  } else if (e.key === 'm' || e.key === 'M') {
+    e.preventDefault();
+    const m = store.addMarker(audioEngine.getCurrentTime());
+    if (m) showToast(`Marked "${m.label}"`);
+  } else if (e.key === 'l' || e.key === 'L') {
+    e.preventDefault();
+    store.toggleLoop();
+  } else if (e.key === 'i' || e.key === 'I') {
+    e.preventDefault();
+    els.setLoopInBtn.click();
+  } else if (e.key === 'o' || e.key === 'O') {
+    e.preventDefault();
+    els.setLoopOutBtn.click();
+  } else if (e.key === 'c' || e.key === 'C') {
+    e.preventDefault();
+    store.clearLoop();
+  } else if (e.key === '+' || e.key === '=') {
+    e.preventDefault();
+    waveformView.zoomBy(1.4);
+  } else if (e.key === '-' || e.key === '_') {
+    e.preventDefault();
+    waveformView.zoomBy(1 / 1.4);
+  } else if (e.key >= '1' && e.key <= '9') {
+    const idx = Number(e.key) - 1;
+    const m = store.state.markers[idx];
+    if (m) {
+      e.preventDefault();
+      seekTo(m.time);
+    }
+  }
+});
