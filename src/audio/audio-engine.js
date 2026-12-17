@@ -40,11 +40,27 @@ export function extractWaveformPeaks(audioBuffer, bucketSize = 256) {
   return { bucketSize, bucketCount, mins, maxs, rms };
 }
 
+export const DEFAULT_EQ_BANDS = [
+  { id: 'low', label: 'Low', type: 'lowshelf', freq: 110, q: 0.7, gain: 0 },
+  { id: 'lowMid', label: 'Low Mid', type: 'peaking', freq: 420, q: 1.2, gain: 0 },
+  { id: 'highMid', label: 'High Mid', type: 'peaking', freq: 2400, q: 1.2, gain: 0 },
+  { id: 'high', label: 'High', type: 'highshelf', freq: 7500, q: 0.7, gain: 0 },
+];
+
 export class AudioEngine {
   constructor() {
     this.ctx = null;
     this.worklet = null;
+    this.eqFilters = [];
     this.gainNode = null;
+    this.analyser = null;
+    this.splitter = null;
+    this.analyserL = null;
+    this.analyserR = null;
+    this._freqBytes = null;
+    this._timeL = null;
+    this._timeR = null;
+    this._bandOut = new Float32Array(22);
     this.ready = false;
 
     this.sampleRate = 44100;
@@ -57,6 +73,8 @@ export class AudioEngine {
     this.cents = 0;
     this.volume = 0.9;
     this.channelMode = 'stereo';
+    this.eqEnabled = true;
+    this.eqBands = DEFAULT_EQ_BANDS.map((b) => ({ ...b }));
 
     this.loopEnabled = false;
     this.loopStartSec = 0;
@@ -90,10 +108,44 @@ export class AudioEngine {
       outputChannelCount: [2],
     });
 
+    this.eqFilters = this.eqBands.map((band) => {
+      const f = this.ctx.createBiquadFilter();
+      f.type = band.type;
+      f.frequency.value = band.freq;
+      f.Q.value = band.q;
+      f.gain.value = this.eqEnabled ? band.gain : 0;
+      return f;
+    });
+
     this.gainNode = this.ctx.createGain();
     this.gainNode.gain.value = this.volume;
-    this.worklet.connect(this.gainNode);
-    this.gainNode.connect(this.ctx.destination);
+
+    this.analyser = this.ctx.createAnalyser();
+    this.analyser.fftSize = 1024;
+    this.analyser.smoothingTimeConstant = 0.72;
+
+    this.splitter = this.ctx.createChannelSplitter(2);
+    this.analyserL = this.ctx.createAnalyser();
+    this.analyserL.fftSize = 256;
+    this.analyserR = this.ctx.createAnalyser();
+    this.analyserR.fftSize = 256;
+
+    this._freqBytes = new Uint8Array(this.analyser.frequencyBinCount);
+    this._timeL = new Float32Array(this.analyserL.fftSize);
+    this._timeR = new Float32Array(this.analyserR.fftSize);
+
+    let tail = this.worklet;
+    for (const f of this.eqFilters) {
+      tail.connect(f);
+      tail = f;
+    }
+    tail.connect(this.gainNode);
+    this.gainNode.connect(this.analyser);
+    this.analyser.connect(this.ctx.destination);
+
+    this.gainNode.connect(this.splitter);
+    this.splitter.connect(this.analyserL, 0);
+    this.splitter.connect(this.analyserR, 1);
 
     this.worklet.port.onmessage = (event) => {
       const msg = event.data;
@@ -244,6 +296,102 @@ export class AudioEngine {
     if (this.ready) {
       this.worklet.port.postMessage({ type: 'setChannelMode', mode });
     }
+  }
+
+  setEq(enabled, bands) {
+    this.eqEnabled = Boolean(enabled);
+    if (Array.isArray(bands) && bands.length === this.eqBands.length) {
+      this.eqBands = bands.map((b, i) => ({ ...this.eqBands[i], ...b }));
+    }
+    if (!this.ready || !this.ctx || this.eqFilters.length === 0) return;
+    const now = this.ctx.currentTime;
+    for (let i = 0; i < this.eqFilters.length; i++) {
+      const f = this.eqFilters[i];
+      const b = this.eqBands[i];
+      f.type = b.type;
+      f.frequency.setTargetAtTime(Math.max(20, Math.min(18000, b.freq)), now, 0.015);
+      f.Q.setTargetAtTime(Math.max(0.2, Math.min(12, b.q)), now, 0.015);
+      f.gain.setTargetAtTime(this.eqEnabled ? Math.max(-18, Math.min(18, b.gain)) : 0, now, 0.015);
+    }
+  }
+
+  getAudioTelemetry() {
+    if (!this.ready || !this.playing || !this.analyser || !this.analyserL || !this.analyserR) {
+      return null;
+    }
+
+    this.analyser.getByteFrequencyData(this._freqBytes);
+    this.analyserL.getFloatTimeDomainData(this._timeL);
+    this.analyserR.getFloatTimeDomainData(this._timeR);
+
+    const nyquist = (this.ctx.sampleRate || 48000) * 0.5;
+    const binCount = this._freqBytes.length;
+    const numBands = this._bandOut.length;
+    const minFreq = 40;
+    const maxFreq = Math.min(14000, nyquist * 0.92);
+
+    let weightedSum = 0;
+    let totalMag = 0;
+    let bassSum = 0;
+    let midSum = 0;
+    let highSum = 0;
+
+    for (let i = 0; i < numBands; i++) {
+      const fLo = minFreq * Math.pow(maxFreq / minFreq, i / numBands);
+      const fHi = minFreq * Math.pow(maxFreq / minFreq, (i + 1) / numBands);
+      const b0 = Math.max(1, Math.floor((fLo / nyquist) * binCount));
+      const b1 = Math.min(binCount - 1, Math.max(b0, Math.ceil((fHi / nyquist) * binCount)));
+
+      let peak = 0;
+      let sum = 0;
+      for (let b = b0; b <= b1; b++) {
+        const v = this._freqBytes[b] / 255;
+        if (v > peak) peak = v;
+        sum += v;
+      }
+      const val = 0.65 * peak + 0.35 * (sum / Math.max(1, b1 - b0 + 1));
+      this._bandOut[i] = val;
+
+      weightedSum += i * val;
+      totalMag += val;
+      if (i < 6) bassSum += val;
+      else if (i < 15) midSum += val;
+      else highSum += val;
+    }
+
+    let sumLL = 0;
+    let sumRR = 0;
+    let sumLR = 0;
+    const nSamples = this._timeL.length;
+    for (let i = 0; i < nSamples; i++) {
+      const l = this._timeL[i];
+      const r = this._timeR[i];
+      sumLL += l * l;
+      sumRR += r * r;
+      sumLR += l * r;
+    }
+    const rms = Math.min(1, Math.sqrt(0.5 * (sumLL + sumRR) / nSamples) * 3.2);
+    const denom = Math.sqrt(sumLL * sumRR);
+    const corr = denom > 1e-6 ? Math.max(-1, Math.min(1, sumLR / denom)) : 1;
+
+    return {
+      bands: this._bandOut,
+      bass: bassSum / 6,
+      mid: midSum / 9,
+      high: highSum / 7,
+      rms,
+      corr,
+      centroid: totalMag > 0.01 ? (weightedSum / (totalMag * Math.max(1, numBands - 1))) : 0.35,
+      timeL: this._timeL,
+      timeR: this._timeR,
+    };
+  }
+
+  getOutputLatencySec() {
+    if (!this.ctx) return 0;
+    const base = Number.isFinite(this.ctx.baseLatency) ? this.ctx.baseLatency : 0;
+    const out = Number.isFinite(this.ctx.outputLatency) && this.ctx.outputLatency > 0 ? this.ctx.outputLatency : 0.025;
+    return Math.min(0.25, base + out);
   }
 
   getCurrentTime() {

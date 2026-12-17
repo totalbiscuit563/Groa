@@ -3,8 +3,28 @@
  */
 
 import { clamp } from '../utils/format.js';
+import { DEFAULT_EQ_BANDS } from '../audio/audio-engine.js';
 
 const STORAGE_PREFIX = 'groa.session.v1.';
+
+function cloneDefaultEqBands() {
+  return DEFAULT_EQ_BANDS.map((b) => ({ ...b }));
+}
+
+function sanitizeEqBands(rawBands) {
+  const base = cloneDefaultEqBands();
+  if (!Array.isArray(rawBands)) return base;
+  return base.map((def, i) => {
+    const src = rawBands[i];
+    if (!src || typeof src !== 'object') return def;
+    return {
+      ...def,
+      freq: Math.round(clamp(Number(src.freq ?? def.freq), 20, 18000)),
+      q: Math.round(clamp(Number(src.q ?? def.q), 0.3, 8.0) * 100) / 100,
+      gain: Math.round(clamp(Number(src.gain ?? def.gain), -15, 15) * 10) / 10,
+    };
+  });
+}
 
 export class SessionStore {
   constructor() {
@@ -12,6 +32,7 @@ export class SessionStore {
     this.state = {
       trackKey: null,
       fileName: '',
+      fileSize: 0,
       duration: 0,
       sampleRate: 44100,
       channels: 2,
@@ -28,6 +49,9 @@ export class SessionStore {
       loopEnabled: false,
       loopStart: 0,
       loopEnd: 0,
+
+      eqEnabled: true,
+      eqBands: cloneDefaultEqBands(),
 
       markers: [],
       nextMarkerNum: 1,
@@ -57,6 +81,8 @@ export class SessionStore {
         loopEnabled: this.state.loopEnabled,
         loopStart: this.state.loopStart,
         loopEnd: this.state.loopEnd,
+        eqEnabled: this.state.eqEnabled,
+        eqBands: this.state.eqBands,
         markers: this.state.markers,
         nextMarkerNum: this.state.nextMarkerNum,
       };
@@ -70,6 +96,7 @@ export class SessionStore {
     const key = isDemo ? 'demo' : `${fileName}::${fileSize}::${duration.toFixed(2)}`;
     this.state.trackKey = key;
     this.state.fileName = fileName;
+    this.state.fileSize = fileSize;
     this.state.duration = duration;
     this.state.sampleRate = sampleRate;
     this.state.channels = channels;
@@ -85,6 +112,8 @@ export class SessionStore {
     this.state.loopEnabled = false;
     this.state.loopStart = 0;
     this.state.loopEnd = duration;
+    this.state.eqEnabled = true;
+    this.state.eqBands = cloneDefaultEqBands();
     this.state.markers = [];
     this.state.nextMarkerNum = 1;
 
@@ -101,6 +130,8 @@ export class SessionStore {
           this.state.loopEnabled = Boolean(saved.loopEnabled);
           this.state.loopStart = clamp(saved.loopStart ?? 0, 0, duration);
           this.state.loopEnd = clamp(saved.loopEnd ?? duration, 0, duration);
+          if (typeof saved.eqEnabled === 'boolean') this.state.eqEnabled = saved.eqEnabled;
+          if (Array.isArray(saved.eqBands)) this.state.eqBands = sanitizeEqBands(saved.eqBands);
           if (Array.isArray(saved.markers)) {
             this.state.markers = saved.markers
               .filter((m) => typeof m.time === 'number')
@@ -141,6 +172,32 @@ export class SessionStore {
     this.state.channelMode = mode;
     this._persist();
     this.emit('channelMode');
+  }
+
+  setEqEnabled(enabled) {
+    this.state.eqEnabled = Boolean(enabled);
+    this._persist();
+    this.emit('eq');
+  }
+
+  setEqBand(index, patch) {
+    const cur = this.state.eqBands[index];
+    if (!cur) return;
+    this.state.eqBands[index] = {
+      ...cur,
+      freq: patch.freq !== undefined ? Math.round(clamp(patch.freq, 20, 18000)) : cur.freq,
+      q: patch.q !== undefined ? Math.round(clamp(patch.q, 0.3, 8.0) * 100) / 100 : cur.q,
+      gain: patch.gain !== undefined ? Math.round(clamp(patch.gain, -15, 15) * 10) / 10 : cur.gain,
+    };
+    this._persist();
+    this.emit('eq');
+  }
+
+  resetEq() {
+    this.state.eqEnabled = true;
+    this.state.eqBands = cloneDefaultEqBands();
+    this._persist();
+    this.emit('eq');
   }
 
   setVolume(vol) {
@@ -246,9 +303,13 @@ export class SessionStore {
     return JSON.stringify(
       {
         app: 'Groa',
-        version: 1,
+        version: 2,
+        trackKey: this.state.trackKey,
         fileName: this.state.fileName,
+        fileSize: this.state.fileSize || 0,
         duration: this.state.duration,
+        isVideo: this.state.isVideo,
+        isDemo: this.state.isDemo,
         tempo: this.state.tempo,
         semitones: this.state.semitones,
         cents: this.state.cents,
@@ -257,6 +318,8 @@ export class SessionStore {
         loopEnabled: this.state.loopEnabled,
         loopStart: this.state.loopStart,
         loopEnd: this.state.loopEnd,
+        eqEnabled: this.state.eqEnabled,
+        eqBands: this.state.eqBands,
         markers: this.state.markers,
       },
       null,
@@ -276,6 +339,8 @@ export class SessionStore {
     if (typeof data.loopEnabled === 'boolean') this.state.loopEnabled = data.loopEnabled;
     if (typeof data.loopStart === 'number') this.state.loopStart = clamp(data.loopStart, 0, dur);
     if (typeof data.loopEnd === 'number') this.state.loopEnd = clamp(data.loopEnd, 0, dur);
+    if (typeof data.eqEnabled === 'boolean') this.state.eqEnabled = data.eqEnabled;
+    if (Array.isArray(data.eqBands)) this.state.eqBands = sanitizeEqBands(data.eqBands);
     if (Array.isArray(data.markers)) {
       this.state.markers = data.markers
         .filter((m) => typeof m.time === 'number')

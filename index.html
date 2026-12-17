@@ -52,6 +52,7 @@
               <div class="brand-text">
                 <h1 class="brand-name hpv2-gothic-face">
                   <span>Groa</span>
+                  <span>Studio</span>
                 </h1>
               </div>
             </div>
@@ -79,7 +80,6 @@
               accept="audio/*,video/*,.mp3,.wav,.flac,.m4a,.ogg,.aac,.mp4,.mov,.webm,.m4v"
               hidden
             />
-            <input id="importInput" type="file" accept=".json,application/json" hidden />
             <button id="openFileBtn" class="hpv2-nav-row hpv2-btn-sheen" type="button">
               <span class="nav-glyph">⊕</span>
               <span class="nav-text">Open File</span>
@@ -91,7 +91,24 @@
           </div>
 
           <div class="hpv2-rail-group">
-            <div class="hpv2-rail-label">LAYOUT</div>
+            <div class="hpv2-rail-label">SESSIONS</div>
+            <button id="chooseSaveDirBtn" class="hpv2-nav-row hpv2-btn-sheen" type="button" title="Choose folder for saves and 2-minute paused auto-save">
+              <span class="nav-glyph">▣</span>
+              <span class="nav-text">Save Folder</span>
+            </button>
+            <button id="exportBtn" class="hpv2-nav-row hpv2-btn-sheen" type="button" title="Save session to folder" hidden>
+              <span class="nav-glyph">↓</span>
+              <span class="nav-text">Save Session</span>
+            </button>
+            <button id="importBtn" class="hpv2-nav-row hpv2-btn-sheen" type="button" title="Choose a session file from saves folder">
+              <span class="nav-glyph">↗</span>
+              <span class="nav-text">Open Session</span>
+            </button>
+            <div id="autoSaveStatus" class="autosave-status">Off</div>
+          </div>
+
+          <div class="hpv2-rail-group">
+            <div class="hpv2-rail-label">WORKSPACE</div>
             <button id="freeDragBtn" class="hpv2-nav-row hpv2-btn-sheen" type="button" hidden>
               <span class="nav-glyph">⊞</span>
               <span class="nav-text">Free Drag</span>
@@ -99,14 +116,6 @@
             <button id="resetLayoutBtn" class="hpv2-nav-row hpv2-btn-sheen" type="button" hidden>
               <span class="nav-glyph">↺</span>
               <span class="nav-text">Reset Layout</span>
-            </button>
-            <button id="exportBtn" class="hpv2-nav-row hpv2-btn-sheen" type="button" hidden>
-              <span class="nav-glyph">↗</span>
-              <span class="nav-text">Export</span>
-            </button>
-            <button id="importBtn" class="hpv2-nav-row hpv2-btn-sheen" type="button" hidden>
-              <span class="nav-glyph">↙</span>
-              <span class="nav-text">Import</span>
             </button>
           </div>
 
@@ -125,59 +134,50 @@
 
       <!-- Right Main Stage -->
       <div class="hpv2-main-col">
-        <!-- Top Bar -->
-        <header class="top-bar hpv2-banner">
+        <!-- Nous Portal Page Header Strip -->
+        <header class="top-bar hpv2-banner" data-page-header>
           <div class="banner-left">
-            <div id="trackPill" class="track-pill" hidden>
-              <span id="trackKindDot" class="track-kind-dot"></span>
-              <span id="trackTitle" class="track-title">Untitled</span>
-              <span class="pill-divider">/</span>
-              <span id="trackMeta" class="track-meta">0:00</span>
+            <div class="hpv2-crumb">
+              <span class="crumb-slash">//</span>
+              <span id="pageCrumbLabel" class="crumb-title">OVERVIEW</span>
             </div>
+          </div>
+
+          <div id="trackPill" class="track-pill" hidden>
+            <span id="trackKindDot" class="track-kind-dot"></span>
+            <span id="trackTitle" class="track-title">Untitled</span>
+            <span class="pill-divider">/</span>
+            <span id="trackMeta" class="track-meta">0:00</span>
           </div>
         </header>
 
-        <!-- Welcome View -->
+        <!-- Welcome View (Moving ASCII Sheet Music + Center Open File) -->
         <main id="welcomeView" class="welcome-sanctuary">
-          <div class="welcome-portal-grid">
-            <div class="hpv2-inverted-band">
-              <div class="hpv2-band-art" aria-hidden="true"></div>
-              <div class="hpv2-band-content">
-                <h2 class="welcome-heading hpv2-gothic-face">Drop audio or video</h2>
-                <p class="welcome-copy">
-                  MP3, WAV, MP4, MOV, WEBM
-                </p>
-                <div class="welcome-cta">
-                  <button id="welcomeOpenBtn" class="primary-pearl-btn hpv2-btn-sheen" type="button">
-                    Open File
-                  </button>
-                  <button id="welcomeDemoBtn" class="ghost-pill hpv2-btn-sheen" type="button">
-                    Sample
-                  </button>
-                </div>
-              </div>
-              <div class="welcome-art-frame">
-                <img id="welcomeArtImg" src="./assets/icon-main.jpg" alt="Groa" />
-              </div>
-            </div>
+          <canvas id="welcomeAsciiCanvas" class="welcome-ascii-canvas" aria-hidden="true"></canvas>
+          <div class="welcome-center-cta">
+            <button id="welcomeOpenBtn" class="hermes-btn-primary hpv2-btn-sheen welcome-center-btn" type="button">
+              Open File
+            </button>
           </div>
         </main>
 
         <!-- Studio Workspace -->
         <main id="studioView" class="studio-workspace" hidden>
+          <canvas id="studioAngelCanvas" class="studio-angel-canvas" aria-hidden="true"></canvas>
           <div id="studioGrid" class="nous-grid">
             <!-- Pane 1: Video -->
             <section id="videoStage" class="pane video-stage span-5" hidden data-layout="theater" data-module-id="video">
               <div class="pane-head module-drag-handle">
                 <div class="pane-title-wrap">
                   <span class="drag-grip" aria-hidden="true">⋮⋮</span>
+                  <span class="pane-slash">//</span>
                   <span class="pane-title">Video</span>
                   <span class="pulse-dot"></span>
                   <span id="videoSyncBadge" class="mono-badge">Synced</span>
                 </div>
                 <div class="video-layout-pills">
                   <button class="mini-pill active" data-video-layout="theater" type="button">Fit</button>
-                  <button class="mini-pill" data-video-layout="compact" type="button">Small</button>
+                  <button id="videoPopoutBtn" class="mini-pill" type="button" title="Pop out video window">Pop Out</button>
                   <button class="mini-pill" data-video-layout="hidden" type="button">Hide</button>
                 </div>
               </div>
@@ -191,6 +191,7 @@
               <div class="pane-head module-drag-handle">
                 <div class="pane-title-wrap">
                   <span class="drag-grip" aria-hidden="true">⋮⋮</span>
+                  <span class="pane-slash">//</span>
                   <span class="pane-title">Waveform</span>
                 </div>
                 <div class="zoom-controls">
@@ -219,6 +220,7 @@
               <div class="pane-head module-drag-handle">
                 <div class="pane-title-wrap">
                   <span class="drag-grip" aria-hidden="true">⋮⋮</span>
+                  <span class="pane-slash">//</span>
                   <span class="pane-title">Transport</span>
                 </div>
                 <div class="time-readout">
@@ -269,6 +271,7 @@
               <div class="pane-head module-drag-handle">
                 <div class="pane-title-wrap">
                   <span class="drag-grip" aria-hidden="true">⋮⋮</span>
+                  <span class="pane-slash">//</span>
                   <span class="pane-title">Tempo</span>
                 </div>
                 <button id="resetTempoBtn" class="micro-reset" type="button">Reset</button>
@@ -281,26 +284,30 @@
 
               <div class="slider-row">
                 <button id="tempoDownBtn" class="step-btn" type="button">−</button>
-                <input
-                  id="tempoSlider"
-                  class="ethereal-slider"
-                  type="range"
-                  min="0.25"
-                  max="2.0"
-                  step="0.01"
-                  value="1.0"
-                  aria-label="Tempo"
-                />
+                <div class="tempo-slider-wrap">
+                  <div id="tempoHashes" class="tempo-hashes" aria-hidden="true"></div>
+                  <input
+                    id="tempoSlider"
+                    class="ethereal-slider"
+                    type="range"
+                    min="0.25"
+                    max="2.0"
+                    step="0.01"
+                    value="1.0"
+                    aria-label="Tempo"
+                  />
+                </div>
                 <button id="tempoUpBtn" class="step-btn" type="button">+</button>
               </div>
 
               <div class="preset-chips">
-                <button class="chip-btn" data-tempo="0.5" type="button">0.50×</button>
-                <button class="chip-btn" data-tempo="0.65" type="button">0.65×</button>
-                <button class="chip-btn" data-tempo="0.75" type="button">0.75×</button>
-                <button class="chip-btn" data-tempo="0.85" type="button">0.85×</button>
-                <button class="chip-btn active" data-tempo="1.0" type="button">1.00×</button>
-                <button class="chip-btn" data-tempo="1.25" type="button">1.25×</button>
+                <button class="chip-btn" data-tempo="0.5" type="button">50%</button>
+                <button class="chip-btn" data-tempo="0.6" type="button">60%</button>
+                <button class="chip-btn" data-tempo="0.7" type="button">70%</button>
+                <button class="chip-btn" data-tempo="0.8" type="button">80%</button>
+                <button class="chip-btn" data-tempo="0.9" type="button">90%</button>
+                <button class="chip-btn active" data-tempo="1.0" type="button">100%</button>
+                <button class="chip-btn" data-tempo="1.1" type="button">110%</button>
               </div>
             </section>
 
@@ -309,6 +316,7 @@
               <div class="pane-head module-drag-handle">
                 <div class="pane-title-wrap">
                   <span class="drag-grip" aria-hidden="true">⋮⋮</span>
+                  <span class="pane-slash">//</span>
                   <span class="pane-title">Transposition</span>
                 </div>
                 <button id="resetPitchBtn" class="micro-reset" type="button">Reset</button>
@@ -373,11 +381,54 @@
               </div>
             </section>
 
-            <!-- Pane 6: Markers -->
-            <section class="pane markers-sanctuary span-7" data-module-id="markers">
+            <!-- Pane 6: Parametric EQ -->
+            <section class="pane eq-pane span-4" data-module-id="eq">
               <div class="pane-head module-drag-handle">
                 <div class="pane-title-wrap">
                   <span class="drag-grip" aria-hidden="true">⋮⋮</span>
+                  <span class="pane-slash">//</span>
+                  <h2 class="pane-title">Parametric EQ</h2>
+                </div>
+                <div class="eq-head-actions">
+                  <button id="eqToggleBtn" class="mini-pill active" type="button">On</button>
+                  <button id="eqResetBtn" class="micro-reset" type="button">Reset</button>
+                </div>
+              </div>
+
+              <div class="eq-canvas-wrap">
+                <canvas id="eqCanvas"></canvas>
+              </div>
+
+              <div class="eq-controls-row">
+                <div class="eq-band-pills" role="group" aria-label="EQ Band">
+                  <button class="mini-pill active" data-eq-band="0" type="button">1</button>
+                  <button class="mini-pill" data-eq-band="1" type="button">2</button>
+                  <button class="mini-pill" data-eq-band="2" type="button">3</button>
+                  <button class="mini-pill" data-eq-band="3" type="button">4</button>
+                </div>
+                <span id="eqReadout" class="eq-readout">Low · 110Hz · 0.0dB</span>
+                <div class="eq-q-wrap" title="Q Factor">
+                  <span class="micro-label">Q</span>
+                  <input
+                    id="eqQSlider"
+                    class="ethereal-slider thin"
+                    type="range"
+                    min="0.3"
+                    max="8.0"
+                    step="0.05"
+                    value="0.7"
+                    aria-label="EQ Q"
+                  />
+                </div>
+              </div>
+            </section>
+
+            <!-- Pane 7: Markers -->
+            <section class="pane markers-sanctuary span-3" data-module-id="markers">
+              <div class="pane-head module-drag-handle">
+                <div class="pane-title-wrap">
+                  <span class="drag-grip" aria-hidden="true">⋮⋮</span>
+                  <span class="pane-slash">//</span>
                   <h2 class="pane-title">Markers</h2>
                   <span id="markerCountBadge" class="count-badge">0</span>
                 </div>
@@ -392,11 +443,12 @@
               <ul id="markersList" class="markers-list"></ul>
             </section>
 
-            <!-- Pane 7: Signal Mesh -->
+            <!-- Pane 8: Signal Mesh -->
             <section class="pane vibe-module span-3" data-module-id="vibe-wire">
               <div class="pane-head module-drag-handle">
                 <div class="pane-title-wrap">
                   <span class="drag-grip" aria-hidden="true">⋮⋮</span>
+                  <span class="pane-slash">//</span>
                   <span class="pane-title">Signal Mesh</span>
                 </div>
               </div>
@@ -405,11 +457,12 @@
               </div>
             </section>
 
-            <!-- Pane 8: Phase -->
+            <!-- Pane 9: Phase -->
             <section class="pane vibe-poster-strip span-2" data-module-id="vibe-poster">
               <div class="pane-head module-drag-handle">
                 <div class="pane-title-wrap">
                   <span class="drag-grip" aria-hidden="true">⋮⋮</span>
+                  <span class="pane-slash">//</span>
                   <span class="pane-title">Phase</span>
                 </div>
               </div>
@@ -442,6 +495,24 @@
         <div><kbd>C</kbd><span>Clear loop</span></div>
         <div><kbd>+</kbd> / <kbd>−</kbd><span>Zoom</span></div>
       </div>
+    </div>
+  </div>
+
+  <!-- Open Session Modal -->
+  <div id="sessionsModal" class="modal-backdrop" hidden>
+    <div class="modal-card sessions-modal-card" role="dialog" aria-modal="true" aria-labelledby="sessionsTitle">
+      <div class="modal-head">
+        <div>
+          <h2 id="sessionsTitle" class="modal-title">Open Session</h2>
+          <div id="sessionsFolderLabel" class="sessions-folder-label"></div>
+        </div>
+        <div class="sessions-head-actions">
+          <button id="changeFolderFromModalBtn" class="mini-pill" type="button">Folder</button>
+          <button id="closeSessionsBtn" class="icon-pill circle" type="button">×</button>
+        </div>
+      </div>
+      <div id="sessionsEmpty" class="sessions-empty" hidden>No session files found in this folder.</div>
+      <ul id="sessionsList" class="sessions-list"></ul>
     </div>
   </div>
 

@@ -5,7 +5,7 @@
  * Uses pointer events so OS file drag-and-drop never collides with UI dragging.
  */
 
-const STORAGE_KEY = 'groa.layout.v1';
+const STORAGE_KEY = 'groa.layout.v3';
 
 export class DragLayoutManager {
   /**
@@ -24,12 +24,39 @@ export class DragLayoutManager {
     this.freeMode = false;
     this.topZ = 20;
     this.defaultOrder = this._getModules().map((el) => el.dataset.moduleId);
-    this.positions = {}; // { [id]: { x, y, w, z } }
+    this.defaultSpans = {};
+    for (const el of this._getModules()) {
+      const m = el.className.match(/\bspan-(\d+)\b/);
+      this.defaultSpans[el.dataset.moduleId] = m ? Number(m[1]) : 4;
+    }
+    this.positions = {}; // { [id]: { x, y, w, h, z } }
+    this.gridSizes = {}; // { [id]: { span, minH } }
     this.dragState = null;
+    this.resizeState = null;
 
+    this._ensureResizeHandles();
     this._loadState();
     this._bindEvents();
     this._applyState();
+  }
+
+  _ensureResizeHandles() {
+    for (const el of this._getModules()) {
+      if (el.querySelector(':scope > .module-resize-handle')) continue;
+      const handle = document.createElement('div');
+      handle.className = 'module-resize-handle';
+      handle.title = 'Drag to resize module';
+      handle.setAttribute('aria-hidden', 'true');
+      el.appendChild(handle);
+    }
+  }
+
+  _setSpanClass(el, span) {
+    const clamped = Math.max(2, Math.min(12, Math.round(span)));
+    for (const cls of Array.from(el.classList)) {
+      if (/^span-\d+$/.test(cls)) el.classList.remove(cls);
+    }
+    el.classList.add(`span-${clamped}`);
   }
 
   _getModules() {
@@ -58,6 +85,9 @@ export class DragLayoutManager {
       if (saved.positions && typeof saved.positions === 'object') {
         this.positions = saved.positions;
       }
+      if (saved.gridSizes && typeof saved.gridSizes === 'object') {
+        this.gridSizes = saved.gridSizes;
+      }
       this.freeMode = Boolean(saved.freeMode);
     } catch {
       // Ignore corrupt saved layout
@@ -73,6 +103,7 @@ export class DragLayoutManager {
           order,
           freeMode: this.freeMode,
           positions: this.positions,
+          gridSizes: this.gridSizes,
         })
       );
     } catch {
@@ -94,14 +125,26 @@ export class DragLayoutManager {
     if (!this.freeMode) {
       this.container.style.minHeight = '';
       for (const el of modules) {
+        const id = el.dataset.moduleId;
         el.style.position = '';
         el.style.left = '';
         el.style.top = '';
         el.style.width = '';
         el.style.height = '';
         el.style.zIndex = '';
+        const gs = this.gridSizes[id];
+        if (gs?.span) {
+          this._setSpanClass(el, gs.span);
+        } else if (this.defaultSpans[id]) {
+          this._setSpanClass(el, this.defaultSpans[id]);
+        }
+        el.style.minHeight = gs?.minH ? `${gs.minH}px` : '';
       }
       return;
+    }
+
+    for (const el of modules) {
+      el.style.minHeight = '';
     }
 
     const cRect = this.container.getBoundingClientRect();
@@ -159,10 +202,15 @@ export class DragLayoutManager {
   resetLayout() {
     this.freeMode = false;
     this.positions = {};
+    this.gridSizes = {};
     const byId = new Map(this._getModules().map((el) => [el.dataset.moduleId, el]));
     for (const id of this.defaultOrder) {
       const el = byId.get(id);
-      if (el) this.container.appendChild(el);
+      if (el) {
+        this.container.appendChild(el);
+        if (this.defaultSpans[id]) this._setSpanClass(el, this.defaultSpans[id]);
+        el.style.minHeight = '';
+      }
     }
     this._applyState();
     localStorage.removeItem(STORAGE_KEY);
@@ -206,6 +254,33 @@ export class DragLayoutManager {
     });
 
     this.container.addEventListener('pointerdown', (e) => {
+      const resizeHandle = e.target.closest('.module-resize-handle');
+      if (resizeHandle) {
+        const mod = resizeHandle.closest('[data-module-id]');
+        if (!mod || mod.parentElement !== this.container || mod.dataset.layout === 'popout') return;
+        e.preventDefault();
+        resizeHandle.setPointerCapture(e.pointerId);
+        const modRect = mod.getBoundingClientRect();
+        const cRect = this.container.getBoundingClientRect();
+        if (this.freeMode) {
+          this.topZ += 1;
+          mod.style.zIndex = String(this.topZ);
+        }
+        mod.classList.add('is-dragging');
+        this.resizeState = {
+          mod,
+          handle: resizeHandle,
+          id: mod.dataset.moduleId,
+          startX: e.clientX,
+          startY: e.clientY,
+          origW: modRect.width,
+          origH: modRect.height,
+          origLeft: modRect.left - cRect.left,
+          origTop: modRect.top - cRect.top,
+        };
+        return;
+      }
+
       const handle = e.target.closest('.module-drag-handle');
       if (!handle) {
         // Bring clicked module forward in free mode
@@ -224,7 +299,7 @@ export class DragLayoutManager {
       if (e.target.closest('button, input')) return;
 
       const mod = handle.closest('[data-module-id]');
-      if (!mod || mod.parentElement !== this.container) return;
+      if (!mod || mod.parentElement !== this.container || mod.dataset.layout === 'popout') return;
 
       e.preventDefault();
       handle.setPointerCapture(e.pointerId);
@@ -252,6 +327,42 @@ export class DragLayoutManager {
     });
 
     this.container.addEventListener('pointermove', (e) => {
+      if (this.resizeState) {
+        const rs = this.resizeState;
+        const cRect = this.container.getBoundingClientRect();
+        const dx = e.clientX - rs.startX;
+        const dy = e.clientY - rs.startY;
+
+        if (this.freeMode) {
+          const maxW = Math.max(200, cRect.width - rs.origLeft);
+          const maxH = Math.max(110, cRect.height - rs.origTop);
+          const nextW = Math.max(190, Math.min(maxW, Math.round(rs.origW + dx)));
+          const nextH = Math.max(100, Math.min(maxH, Math.round(rs.origH + dy)));
+          rs.mod.style.position = 'absolute';
+          rs.mod.style.left = `${Math.round(rs.origLeft)}px`;
+          rs.mod.style.top = `${Math.round(rs.origTop)}px`;
+          rs.mod.style.width = `${nextW}px`;
+          rs.mod.style.height = `${nextH}px`;
+          this.positions[rs.id] = {
+            x: Math.round(rs.origLeft),
+            y: Math.round(rs.origTop),
+            w: nextW,
+            h: nextH,
+            z: this.topZ,
+          };
+        } else {
+          const colW = Math.max(24, cRect.width / 12);
+          const newSpan = Math.max(2, Math.min(12, Math.round((rs.origW + dx) / colW)));
+          const maxH = Math.max(140, Math.round(cRect.height * 0.72));
+          const newMinH = Math.max(90, Math.min(maxH, Math.round(rs.origH + dy)));
+          this._setSpanClass(rs.mod, newSpan);
+          rs.mod.style.minHeight = `${newMinH}px`;
+          this.gridSizes[rs.id] = { span: newSpan, minH: newMinH };
+        }
+        if (this.onLayoutChange) this.onLayoutChange();
+        return;
+      }
+
       if (!this.dragState) return;
       const d = this.dragState;
 
@@ -306,6 +417,17 @@ export class DragLayoutManager {
     });
 
     const endDrag = (e) => {
+      if (this.resizeState) {
+        const rs = this.resizeState;
+        this.resizeState = null;
+        rs.mod.classList.remove('is-dragging');
+        if (rs.handle.hasPointerCapture(e.pointerId)) {
+          rs.handle.releasePointerCapture(e.pointerId);
+        }
+        this._saveState();
+        if (this.onLayoutChange) this.onLayoutChange();
+        return;
+      }
       if (!this.dragState) return;
       const d = this.dragState;
       this.dragState = null;
