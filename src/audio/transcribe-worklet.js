@@ -115,7 +115,22 @@ class TranscribeWorkletProcessor extends AudioWorkletProcessor {
           this.engine.setChannelMode(msg.mode);
           break;
         case 'setStemMutes':
+          this.engine.setStemMutes(msg.mutes);
           this.stemIsolator.setMutes(msg.mutes);
+          break;
+        case 'setSeparatedStems':
+          this.engine.setSeparatedStems({
+            drumsL: new Float32Array(msg.drumsL),
+            drumsR: new Float32Array(msg.drumsR),
+            bassL: new Float32Array(msg.bassL),
+            bassR: new Float32Array(msg.bassR),
+            vocalsL: new Float32Array(msg.vocalsL),
+            vocalsR: new Float32Array(msg.vocalsR),
+            otherL: new Float32Array(msg.otherL),
+            otherR: new Float32Array(msg.otherR),
+          });
+          this.stemIsolator.reset();
+          this.port.postMessage({ type: 'stemsReady' });
           break;
         case 'setBeatGrid':
           this.beatTimes = msg.beatTimes ? new Float32Array(msg.beatTimes) : null;
@@ -139,8 +154,9 @@ class TranscribeWorkletProcessor extends AudioWorkletProcessor {
 
   _getEffectiveOutputTimeSec(samplePos) {
     const srcSr = this.engine.sampleRate || sampleRate;
+    const stemDelay = this.engine.hasPrecomputedStems ? 0 : this.stemIsolator.getLatencySamples();
     const stemLatencySec =
-      (this.stemIsolator.getLatencySamples() / sampleRate) * (this.engine.tempo || 1);
+      (stemDelay / sampleRate) * (this.engine.tempo || 1);
     return samplePos / srcSr - stemLatencySec;
   }
 
@@ -155,7 +171,7 @@ class TranscribeWorkletProcessor extends AudioWorkletProcessor {
 
   _mixClickIntoBlock(outL, outR, n, prevSamplePos, currSamplePos) {
     const srcSr = this.engine.sampleRate || sampleRate;
-    const delayOutSamples = this.stemIsolator.getLatencySamples();
+    const delayOutSamples = this.engine.hasPrecomputedStems ? 0 : this.stemIsolator.getLatencySamples();
     const delaySrcSamples = delayOutSamples * (this.engine.tempo || 1) * (srcSr / sampleRate);
     const effPrevSec = (prevSamplePos - delaySrcSamples) / srcSr;
     const effCurrSec = (currSamplePos - delaySrcSamples) / srcSr;
@@ -245,7 +261,9 @@ class TranscribeWorkletProcessor extends AudioWorkletProcessor {
     this.engine.process(outL, outR, outL.length);
 
     if (this.engine.playing) {
-      this.stemIsolator.processBlock(outL, outR, outL.length);
+      if (!this.engine.hasPrecomputedStems) {
+        this.stemIsolator.processBlock(outL, outR, outL.length);
+      }
       const currSamplePos = this.engine.getPositionSamples();
       this._mixClickIntoBlock(outL, outR, outL.length, prevSamplePos, currSamplePos);
 

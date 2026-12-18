@@ -7,6 +7,8 @@ import { AsciiAngelController } from '../src/ui/ascii-angel.js';
 import { AsciiSheetController } from '../src/ui/ascii-sheet.js';
 import { computeBiquadMagnitudeDb } from '../src/ui/eq-view.js';
 import { StemIsolator } from '../src/dsp/stem-isolator.mjs';
+import { separateStemsOffline } from '../src/dsp/offline-stem-separator.mjs';
+import { WsolaPitchEngine } from '../src/dsp/wsola-core.mjs';
 import { detectBeatsAndTempo, buildUniformBeatGrid, getLocalBpmAtTime, rescaleBeatGrid } from '../src/dsp/beat-detector.mjs';
 
 test('formatTime and formatTranspositionLabel work accurately', () => {
@@ -681,4 +683,237 @@ test('Manual BPM, Auto BPM reset, and non-zero songStart anchor beats cleanly', 
 
   store2.clearSongStart();
   assert.equal(store2.state.songStart, 0);
+});
+
+test('detectBeatsAndTempo stays bar-perfect through 169 BPM syncopated breakdowns, fills, and quiet bridges', () => {
+  const sr = 48000;
+  const addKick = (buf, sample, amp = 0.9) => {
+    for (let i = 0; i < 1400 && sample + i < buf.length; i++) {
+      const f = 55 + 85 * Math.exp(-i / 220);
+      buf[sample + i] += amp * Math.sin((2 * Math.PI * f * i) / sr) * Math.exp(-i / 340);
+    }
+  };
+  const addSnare = (buf, sample, amp = 0.75) => {
+    for (let i = 0; i < 1100 && sample + i < buf.length; i++) {
+      const noise = (((sample + i) * 2654435761) & 255) / 128 - 1;
+      const tone = Math.sin((2 * Math.PI * 195 * i) / sr);
+      buf[sample + i] += amp * (0.75 * noise + 0.35 * tone) * Math.exp(-i / 220);
+    }
+  };
+  const addCrash = (buf, sample, amp = 0.45) => {
+    for (let i = 0; i < 6000 && sample + i < buf.length; i++) {
+      const n = ((((sample + i) * 1103515245 + 12345) >>> 16) & 255) / 128 - 1;
+      const hp = i > 0 ? n - (((((sample + i - 1) * 1103515245 + 12345) >>> 16) & 255) / 128 - 1) : 0;
+      buf[sample + i] += amp * hp * Math.exp(-i / 1800);
+    }
+  };
+
+  // 1. 169 BPM mathcore with 4-bar half-time syncopated breakdown & 16th-note bar-end drum fills
+  const dur = 24;
+  const N = sr * dur;
+  const left = new Float32Array(N);
+  for (let i = 0; i < N; i++) {
+    left[i] = 0.25 * Math.tanh((Math.sin((2 * Math.PI * 73.4 * i) / sr) + 0.7 * Math.sin((2 * Math.PI * 110.1 * i) / sr)) * 5.0);
+  }
+  const period = 60 / 169;
+  const trueBeats = [];
+  let t = 0.22;
+  let b = 0;
+  while (t < dur - 0.5) {
+    const bar = Math.floor(b / 4);
+    const bib = b % 4;
+    trueBeats.push({ t, isDown: bib === 0 });
+    const s0 = Math.floor(t * sr);
+    if (bar >= 4 && bar < 8) {
+      if (bib === 0) { addKick(left, s0, 0.95); addCrash(left, s0, 0.4); }
+      if (bib === 1) addKick(left, s0 + Math.floor(0.5 * period * sr), 0.75);
+      if (bib === 2) addSnare(left, s0, 0.9);
+      if (bib === 3) addKick(left, s0 + Math.floor(0.25 * period * sr), 0.7);
+    } else {
+      if (bib === 0) { addKick(left, s0, 0.95); if (bar % 4 === 0) addCrash(left, s0, 0.45); }
+      if (bib === 2) addKick(left, s0, 0.85);
+      if (bib === 1 || bib === 3) addSnare(left, s0, 0.8);
+      if (bar % 4 === 3 && bib === 3) {
+        for (const sub of [0.25, 0.5, 0.75]) addSnare(left, s0 + Math.floor(sub * period * sr), 0.65);
+      }
+    }
+    t += period;
+    b++;
+  }
+
+  const res = detectBeatsAndTempo({ left, sampleRate: sr });
+  assert.ok(Math.abs(res.bpm - 169) <= 0.5, `Expected 169 BPM, got ${res.bpm}`);
+  let downMatches = 0;
+  let totalDown = 0;
+  for (const tb of trueBeats) {
+    let best = 1e9;
+    let bestIdx = -1;
+    for (let i = 0; i < res.beatTimes.length; i++) {
+      const d = Math.abs(res.beatTimes[i] - tb.t);
+      if (d < best) { best = d; bestIdx = i; }
+    }
+    assert.ok(best * 1000 < 20, `Beat at ${tb.t.toFixed(3)}s drifted ${(best * 1000).toFixed(1)} ms off meter`);
+    if (tb.isDown) {
+      totalDown++;
+      if (bestIdx >= 0 && res.beatIsDownbeat[bestIdx] === 1) downMatches++;
+    }
+  }
+  assert.equal(downMatches, totalDown, `Expected 100% downbeat alignment (${totalDown}/${totalDown}), got ${downMatches}`);
+});
+
+test('Offline 4096-pt non-causal separator reconstructs bit-identically with 0ms playback latency in WsolaPitchEngine', () => {
+  const sr = 48000;
+  const N = 48000;
+  const makeMix = (inc) => {
+    const l = new Float32Array(N);
+    const r = new Float32Array(N);
+    for (let i = 0; i < N; i++) {
+      let sl = 0;
+      let sr_ = 0;
+      if (inc.bass) {
+        const b = 0.55 * (Math.sin((2 * Math.PI * 82.4 * i) / sr) + 0.35 * Math.sin((2 * Math.PI * 164.8 * i) / sr));
+        sl += b;
+        sr_ += b;
+      }
+      if (inc.vocals) {
+        const v = 0.45 * (Math.sin((2 * Math.PI * 260 * i) / sr) + 0.7 * Math.sin((2 * Math.PI * 520 * i) / sr) + 0.45 * Math.sin((2 * Math.PI * 1040 * i) / sr));
+        sl += v;
+        sr_ += v;
+      }
+      if (inc.other) {
+        const g1 = 0.4 * (Math.sin((2 * Math.PI * 330 * i) / sr) + 0.5 * Math.sin((2 * Math.PI * 660 * i) / sr));
+        const g2 = 0.4 * (Math.sin((2 * Math.PI * 415 * i) / sr) + 0.5 * Math.sin((2 * Math.PI * 830 * i) / sr));
+        sl += g1 + 0.25 * g2;
+        sr_ += 0.25 * g1 + g2;
+      }
+      if (inc.drums) {
+        const pos = i % 12000;
+        const kick = pos < 800 ? 0.85 * Math.sin((2 * Math.PI * 65 * i) / sr) * Math.exp(-pos / 250) : 0;
+        const snare = pos < 900 ? 0.65 * (((i * 2654435761) & 255) / 128 - 1) * Math.exp(-pos / 260) : 0;
+        sl += kick + snare;
+        sr_ += kick + snare;
+      }
+      l[i] = sl;
+      r[i] = sr_;
+    }
+    return { l, r };
+  };
+
+  const full = makeMix({ bass: true, vocals: true, other: true, drums: true });
+  const stems = separateStemsOffline(full.l, full.r, sr);
+
+  // 1. Bit-exact unity sum across every sample
+  let maxReconErr = 0;
+  for (let i = 0; i < N; i++) {
+    const sumL = stems.drumsL[i] + stems.bassL[i] + stems.vocalsL[i] + stems.otherL[i];
+    const sumR = stems.drumsR[i] + stems.bassR[i] + stems.vocalsR[i] + stems.otherR[i];
+    maxReconErr = Math.max(maxReconErr, Math.abs(sumL - full.l[i]), Math.abs(sumR - full.r[i]));
+  }
+  assert.ok(maxReconErr < 1e-5, `Expected lossless 4-stem partition, got max err ${maxReconErr}`);
+
+  // 2. High separation fidelity across all 4 stems at 0ms latency
+  for (const stem of ['bass', 'vocals', 'other', 'drums']) {
+    const ideal = makeMix({
+      bass: stem !== 'bass',
+      vocals: stem !== 'vocals',
+      other: stem !== 'other',
+      drums: stem !== 'drums',
+    });
+    let errSq = 0;
+    let refSq = 0;
+    for (let i = 2000; i < N - 2000; i++) {
+      const m =
+        (stem === 'drums' ? 0 : stems.drumsL[i]) +
+        (stem === 'bass' ? 0 : stems.bassL[i]) +
+        (stem === 'vocals' ? 0 : stems.vocalsL[i]) +
+        (stem === 'other' ? 0 : stems.otherL[i]);
+      const d = m - ideal.l[i];
+      errSq += d * d;
+      refSq += ideal.l[i] * ideal.l[i];
+    }
+    const residualDb = 10 * Math.log10((errSq + 1e-9) / (refSq + 1e-9));
+    assert.ok(residualDb < -22.0, `Expected <= -22 dB residual error when muting ${stem}, got ${residualDb.toFixed(1)} dB`);
+  }
+
+  // 3. Zero-latency mixing inside WsolaPitchEngine
+  const engine = new WsolaPitchEngine();
+  engine.loadBuffer(full.l, full.r, sr);
+  engine.setSeparatedStems(stems);
+  engine.setStemMutes({ vocals: true });
+  engine.setPlaying(true);
+
+  const outL = new Float32Array(2048);
+  const outR = new Float32Array(2048);
+  engine.process(outL, outR, 2048);
+
+  // Skip 160-sample anti-click entry fade and verify 0ms sample-exact alignment to (drums+bass+other)
+  let maxDelayErr = 0;
+  for (let i = 200; i < 2048; i++) {
+    const expected = stems.drumsL[i] + stems.bassL[i] + stems.otherL[i];
+    maxDelayErr = Math.max(maxDelayErr, Math.abs(outL[i] - expected));
+  }
+  assert.ok(maxDelayErr < 1e-5, `Expected 0-sample latency WSOLA stem mix, got err ${maxDelayErr}`);
+});
+
+test('Offline separator keeps double-tracked metal guitars, vibrato vocals, changing bass, and drums distinct', () => {
+  const sr = 48000;
+  const N = sr * 4;
+  const drumsL = new Float32Array(N), drumsR = new Float32Array(N);
+  const bassL = new Float32Array(N), bassR = new Float32Array(N);
+  const gtrL = new Float32Array(N), gtrR = new Float32Array(N);
+  const voxL = new Float32Array(N), voxR = new Float32Array(N);
+  const mixL = new Float32Array(N), mixR = new Float32Array(N);
+
+  let phiV = 0;
+  let phiB = 0;
+  const notes = [73.42, 82.41, 98.0, 65.41];
+
+  for (let i = 0; i < N; i++) {
+    const t = i / sr;
+    const beatPos = t % 0.5;
+    const kick = beatPos < 0.08 ? Math.exp(-beatPos * 55) * 0.65 * Math.sin(2 * Math.PI * (55 + 90 * Math.exp(-beatPos * 40)) * beatPos) : 0;
+    const snarePos = (t + 0.25) % 0.5;
+    const snare = snarePos < 0.07 ? Math.exp(-snarePos * 60) * 0.35 * (Math.sin(i * 1.73) * Math.cos(i * 0.61) + 0.4 * Math.sin(2 * Math.PI * 210 * snarePos)) : 0;
+    drumsL[i] = kick + snare * 0.9;
+    drumsR[i] = kick + snare * 1.1;
+
+    const fBass = notes[Math.floor(t * 2) % notes.length];
+    phiB += (2 * Math.PI * fBass) / sr;
+    const bSig = 0.32 * Math.sin(phiB) + 0.14 * Math.sin(2 * phiB);
+    bassL[i] = bSig;
+    bassR[i] = bSig;
+
+    const g1Raw = Math.sin(2 * Math.PI * 146.8 * t) + 0.6 * Math.sin(2 * Math.PI * 220.0 * t) + 0.4 * Math.sin(2 * Math.PI * 440.0 * t);
+    const g2Raw = Math.sin(2 * Math.PI * 147.6 * t + 0.7) + 0.6 * Math.sin(2 * Math.PI * 221.1 * t + 0.4) + 0.4 * Math.sin(2 * Math.PI * 442.3 * t);
+    const g1 = 0.28 * Math.tanh(2.5 * g1Raw);
+    const g2 = 0.28 * Math.tanh(2.5 * g2Raw);
+    gtrL[i] = 0.90 * g1 + 0.22 * g2;
+    gtrR[i] = 0.22 * g1 + 0.90 * g2;
+
+    const fV = (340 + 40 * Math.sin(2 * Math.PI * 0.8 * t)) * (1 + 0.015 * Math.sin(2 * Math.PI * 5.5 * t));
+    phiV += (2 * Math.PI * fV) / sr;
+    const v = 0.26 * (Math.sin(phiV) + 0.5 * Math.sin(2 * phiV) + 0.25 * Math.sin(3 * phiV));
+    voxL[i] = v;
+    voxR[i] = v;
+
+    mixL[i] = drumsL[i] + bassL[i] + gtrL[i] + voxL[i];
+    mixR[i] = drumsR[i] + bassR[i] + gtrR[i] + voxR[i];
+  }
+
+  const stems = separateStemsOffline(mixL, mixR, sr);
+  const corr = (a, b) => {
+    let ab = 0, aa = 0, bb = 0;
+    for (let i = 8000; i < N - 8000; i++) {
+      ab += a[i] * b[i];
+      aa += a[i] * a[i];
+      bb += b[i] * b[i];
+    }
+    return ab / (Math.sqrt(aa * bb) + 1e-12);
+  };
+
+  assert.ok(corr(stems.vocalsL, voxL) > 0.96, `Expected metal vocal corr > 0.96, got ${corr(stems.vocalsL, voxL).toFixed(3)}`);
+  assert.ok(corr(stems.bassL, bassL) > 0.90, `Expected metal bass corr > 0.90, got ${corr(stems.bassL, bassL).toFixed(3)}`);
+  assert.ok(corr(stems.otherL, gtrL) > 0.88, `Expected double-tracked guitar corr > 0.88, got ${corr(stems.otherL, gtrL).toFixed(3)}`);
+  assert.ok(corr(stems.drumsL, drumsL) > 0.52, `Expected metal drums corr > 0.52, got ${corr(stems.drumsL, drumsL).toFixed(3)}`);
+  assert.ok(corr(stems.drumsL, voxL) < 0.05, `Expected near-zero vocal bleed into drums, got ${corr(stems.drumsL, voxL).toFixed(3)}`);
 });

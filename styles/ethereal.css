@@ -1203,6 +1203,7 @@ input:focus-visible {
   -webkit-appearance: none;
   appearance: none;
   width: 100%;
+  margin: 0;
   height: 3px;
   background: var(--hpv2-hairline-strong);
   outline: none;
@@ -1384,6 +1385,26 @@ input:focus-visible {
   font-family: var(--font-mono);
   font-size: 10.5px;
   color: var(--hpv2-body);
+}
+
+[data-module-id='pitch'] .slider-row .step-btn,
+[data-module-id='pitch'] .fine-tune-row .micro-label,
+[data-module-id='pitch'] .fine-tune-row .cents-readout {
+  width: 34px;
+  min-width: 34px;
+  flex-shrink: 0;
+  padding-left: 0;
+  padding-right: 0;
+}
+
+[data-module-id='pitch'] .slider-row #semiDownBtn,
+[data-module-id='pitch'] .fine-tune-row .micro-label {
+  text-align: left;
+}
+
+[data-module-id='pitch'] .slider-row #semiUpBtn,
+[data-module-id='pitch'] .fine-tune-row .cents-readout {
+  text-align: right;
 }
 
 .monitoring-row {

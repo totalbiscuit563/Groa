@@ -145,3 +145,94 @@ test('Looping stays within [loopStart, loopEnd) and triggers onLoopWrap', () => 
   }
   assert.ok(wraps >= 2, `Expected at least 2 loop wraps, got ${wraps}`);
 });
+
+function measureGoertzel(buf, start, len, freq, sampleRate) {
+  const w = (2 * Math.PI * freq) / sampleRate;
+  const cos = Math.cos(w);
+  const sin = Math.sin(w);
+  const coeff = 2 * cos;
+  let q0 = 0;
+  let q1 = 0;
+  let q2 = 0;
+  for (let i = 0; i < len; i++) {
+    const win = 0.5 * (1 - Math.cos((2 * Math.PI * i) / len));
+    q0 = coeff * q1 - q2 + buf[start + i] * win;
+    q2 = q1;
+    q1 = q0;
+  }
+  return Math.hypot(q1 - q2 * cos, q2 * sin) / (len * 0.25);
+}
+
+test('Phase-locked vocoder + Kaiser Sinc preserves polyphonic stereo chords cleanly at 25% speed and -12/+12 semitones', () => {
+  const sr = 48000;
+  const N = Math.floor(sr * 1.4);
+  const freqs = [146.83, 207.65, 311.13, 466.16, 1387.0, 3421.5];
+  const srcL = new Float32Array(N);
+  const srcR = new Float32Array(N);
+  for (let i = 0; i < N; i++) {
+    const t = i / sr;
+    let l = 0;
+    let r = 0;
+    for (let k = 0; k < freqs.length; k++) {
+      const s = 0.14 * Math.sin(2 * Math.PI * freqs[k] * t);
+      l += k % 2 === 0 ? s : s * 0.4;
+      r += k % 2 === 0 ? s * 0.4 : s;
+    }
+    srcL[i] = l;
+    srcR[i] = r;
+  }
+
+  for (const [tempo, semi] of [
+    [0.25, 0],
+    [0.25, -12],
+    [1.0, -12],
+    [1.0, 12],
+    [0.25, 12],
+  ]) {
+    const eng = new WsolaPitchEngine();
+    eng.loadBuffer(srcL, srcR, sr);
+    eng.setTempo(tempo);
+    eng.setTransposition(semi, 0);
+    eng.setPlaying(true);
+
+    const targetSamples = Math.min(Math.floor(sr * 2.5), Math.floor(N / tempo) - 4096);
+    const outL = new Float32Array(targetSamples);
+    const outR = new Float32Array(targetSamples);
+    const bL = new Float32Array(128);
+    const bR = new Float32Array(128);
+    let written = 0;
+    while (eng.playing && written + 128 <= targetSamples) {
+      eng.process(bL, bR, 128);
+      outL.set(bL, written);
+      outR.set(bR, written);
+      written += 128;
+    }
+
+    const winLen = 16384;
+    const mid = Math.floor((written - winLen) * 0.5);
+    let rmsL = 0;
+    let rmsR = 0;
+    for (let i = mid; i < mid + winLen; i++) {
+      rmsL += outL[i] * outL[i];
+      rmsR += outR[i] * outR[i];
+    }
+    rmsL = Math.sqrt(rmsL / winLen);
+    rmsR = Math.sqrt(rmsR / winLen);
+
+    const pitchRatio = Math.pow(2, semi / 12);
+    let tonePow = 0;
+    for (let k = 0; k < freqs.length; k++) {
+      const fShift = freqs[k] * pitchRatio;
+      const ampL = measureGoertzel(outL, mid, winLen, fShift, sr);
+      const expected = k % 2 === 0 ? 0.14 : 0.056;
+      assert.ok(
+        Math.abs(ampL - expected) < 0.015,
+        `tempo=${tempo} semi=${semi} bin=${fShift.toFixed(1)}Hz expected ~${expected}, got ${ampL.toFixed(4)}`
+      );
+      tonePow += 0.5 * ampL * ampL;
+    }
+    const purity = Math.sqrt(tonePow) / (rmsL + 1e-12);
+    assert.ok(purity > 0.97, `Expected >= 97% polyphonic purity at ${tempo}x ${semi}st, got ${(purity * 100).toFixed(1)}%`);
+    assert.ok(Math.abs(rmsR / (rmsL + 1e-9) - 1.0) < 0.03, `Expected stereo balance ~1.0 at ${tempo}x ${semi}st`);
+  }
+});

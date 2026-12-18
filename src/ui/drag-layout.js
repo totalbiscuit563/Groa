@@ -5,7 +5,7 @@
  * Uses pointer events so OS file drag-and-drop never collides with UI dragging.
  */
 
-const STORAGE_KEY = 'groa.layout.v3';
+const STORAGE_KEY = 'groa.layout.v5';
 
 export class DragLayoutManager {
   /**

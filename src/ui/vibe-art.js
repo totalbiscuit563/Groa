@@ -186,7 +186,7 @@ export class VibeArtController {
       this.waterfall[this.rows - 1].set(this.smoothBands);
     }
 
-    const speed = (this.playing ? 1.5 * this.tempo + this.smoothRms * 1.4 : 0.6);
+    const speed = (this.playing ? 0.65 * this.tempo + this.smoothRms * 0.18 : 0.42);
     this.phase += dt * speed;
 
     // Advance & prune shockwave ripples
@@ -375,17 +375,17 @@ export class VibeArtController {
     const pointerDelta = this.eyePointer.active ? (this.eyePointer.x - 0.5) * 3.2 : 0;
     const isLight = this.theme === 'light';
 
-    // Harmonic Lissajous orbit driven by spectral energy & centroid
+    // Harmonic Lissajous orbit driven gently by spectral energy & centroid
     ctx.save();
-    const orbitScale = 0.54 + Math.min(0.4, this.smoothRms * 0.48 + (this.playing ? 0.14 : 0.18));
+    const orbitScale = 0.54 + Math.min(0.28, this.smoothRms * 0.28 + (this.playing ? 0.08 : 0.14));
     ctx.strokeStyle = this.latestTelemetry
-      ? (isLight ? 'rgba(227, 76, 16, 0.35)' : 'rgba(255, 107, 44, 0.38)')
+      ? (isLight ? 'rgba(227, 76, 16, 0.44)' : 'rgba(255, 107, 44, 0.48)')
       : orange;
-    ctx.lineWidth = this.latestTelemetry ? 1.15 : 1.45;
+    ctx.lineWidth = this.latestTelemetry ? 1.35 : 1.5;
     ctx.beginPath();
     const steps = 110;
-    const fxMod = this.curFx + (this.playing ? this.smoothHigh * 0.35 : 0);
-    const fyMod = this.curFy + (this.playing ? this.smoothBass * 0.25 : 0);
+    const fxMod = this.curFx + (this.playing ? this.smoothHigh * 0.12 : 0);
+    const fyMod = this.curFy + (this.playing ? this.smoothBass * 0.09 : 0);
     for (let i = 0; i <= steps; i++) {
       const t = (i / steps) * Math.PI * 2;
       const x = cx + Math.sin(fxMod * t + this.phase * 0.75 + pointerDelta) * maxR * orbitScale;
@@ -395,23 +395,41 @@ export class VibeArtController {
     }
     ctx.stroke();
 
-    // Real-time stereo M/S goniometer vector scope when audio is playing
+    // Real-time stereo M/S goniometer vector scope: high-gain bold trace with soft-knee reticle ceiling
     const tel = this.latestTelemetry;
     if (tel && tel.timeL && tel.timeR) {
       const tL = tel.timeL;
       const tR = tel.timeR;
       const n = tL.length;
+      const scopeGain = (1.55 * maxR) / Math.max(0.52, 0.44 + this.smoothRms * 0.48);
+      const maxVecR = maxR * 0.94;
       ctx.strokeStyle = orange;
-      ctx.lineWidth = 1.4;
+      ctx.lineWidth = 1.65;
       ctx.beginPath();
+      let smX = 0;
+      let smY = 0;
       for (let i = 0; i < n; i += 2) {
         const l = tL[i];
         const r = tR[i];
         // Rotate 45 deg: vertical = Mono (L+R), horizontal = Side (L-R)
-        const sx = cx + (l - r) * 0.707 * maxR * 1.45;
-        const sy = cy - (l + r) * 0.707 * maxR * 1.45;
-        if (i === 0) ctx.moveTo(sx, sy);
-        else ctx.lineTo(sx, sy);
+        let dx = (l - r) * 0.707 * scopeGain;
+        let dy = -(l + r) * 0.707 * scopeGain;
+        const rad = Math.hypot(dx, dy);
+        if (rad > maxVecR) {
+          const softR = maxVecR * Math.tanh(rad / maxVecR);
+          const s = softR / rad;
+          dx *= s;
+          dy *= s;
+        }
+        if (i === 0) {
+          smX = dx;
+          smY = dy;
+          ctx.moveTo(cx + smX, cy + smY);
+        } else {
+          smX += (dx - smX) * 0.86;
+          smY += (dy - smY) * 0.86;
+          ctx.lineTo(cx + smX, cy + smY);
+        }
       }
       ctx.stroke();
     }

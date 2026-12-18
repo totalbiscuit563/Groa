@@ -66,9 +66,9 @@ export class SpectralEqView {
     this.lastTs = ts;
 
     const tel = this.playing && this.getAudioTelemetry ? this.getAudioTelemetry() : null;
-    const attack = Math.min(1, dt * 22);
-    const decay = Math.min(1, dt * 8.5);
-    const peakDecay = dt * 0.28;
+    const attack = Math.min(1, dt * 16);
+    const decay = Math.min(1, dt * 7.5);
+    const peakDecay = dt * 0.24;
 
     if (tel && tel.freqBytes) {
       const freqBytes = tel.freqBytes;
@@ -82,12 +82,18 @@ export class SpectralEqView {
         const b1 = Math.min(binCount - 1, Math.max(b0, Math.ceil((fHi / nyquist) * binCount)));
 
         let maxVal = 0;
+        let sumVal = 0;
         for (let b = b0; b <= b1; b++) {
           const v = freqBytes[b] / 255;
           if (v > maxVal) maxVal = v;
+          sumVal += v;
         }
-        const rate = maxVal > this.bars[i] ? attack : decay;
-        this.bars[i] += (maxVal - this.bars[i]) * rate;
+        const avgVal = sumVal / Math.max(1, b1 - b0 + 1);
+        const raw = 0.6 * maxVal + 0.4 * avgVal;
+        // Soft headroom curve caps loud mastered mixes around ~80% Y-axis height cleanly
+        const shaped = Math.pow(raw, 1.18) * 0.80;
+        const rate = shaped > this.bars[i] ? attack : decay;
+        this.bars[i] += (shaped - this.bars[i]) * rate;
         this.peaks[i] = Math.max(this.bars[i], Math.max(0, this.peaks[i] - peakDecay));
       }
     } else {
