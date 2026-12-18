@@ -81,6 +81,10 @@ export class AudioEngine {
     this.beatTimes = new Float32Array(0);
     this.beatIsDownbeat = new Uint8Array(0);
     this.lastAudioBuffer = null;
+    this.hasPrecomputedStems = false;
+    this._stemWorker = null;
+    this._stemJobId = 0;
+    this.onStemsReady = null;
     this.eqEnabled = true;
     this.eqBands = DEFAULT_EQ_BANDS.map((b) => ({ ...b }));
 
@@ -172,6 +176,9 @@ export class AudioEngine {
         this.reportedSamplePos = msg.samplePos;
         this.lastReportPerf = performance.now();
         if (this.onEnded) this.onEnded();
+      } else if (msg.type === 'stemsReady') {
+        this.hasPrecomputedStems = true;
+        if (this.onStemsReady) this.onStemsReady();
       }
     };
 
@@ -193,6 +200,7 @@ export class AudioEngine {
     this.reportedSamplePos = 0;
     this.lastReportPerf = performance.now();
     this.lastAudioBuffer = audioBuffer;
+    this.hasPrecomputedStems = false;
 
     // Extract multi-resolution waveform peaks & beat grid before transferring PCM buffers
     const finePeaks = extractWaveformPeaks(audioBuffer, 256);
@@ -228,6 +236,7 @@ export class AudioEngine {
     this.worklet.port.postMessage({ type: 'setStemMutes', mutes: this.stemMutes });
     this.setBeatGrid(this.beatTimes, this.beatIsDownbeat);
     this.setClickConfig(this.clickEnabled, this.clickVolume);
+    this._startOfflineStemSeparation(audioBuffer);
 
     return {
       duration: this.duration,
@@ -448,12 +457,86 @@ export class AudioEngine {
     };
   }
 
+  _startOfflineStemSeparation(audioBuffer) {
+    if (typeof Worker === 'undefined' || !this.ready || !audioBuffer) return;
+    // Limit precomputed 4-stem memory to tracks up to 8 minutes cleanly (~400 MB peak)
+    if (audioBuffer.duration > 480 || audioBuffer.length === 0) return;
+
+    const jobId = ++this._stemJobId;
+    if (this._stemWorker) {
+      try { this._stemWorker.terminate(); } catch {}
+      this._stemWorker = null;
+    }
+
+    try {
+      const worker = new Worker('./src/dsp/stem-worker.js', { type: 'module' });
+      this._stemWorker = worker;
+
+      const leftCopy = new Float32Array(audioBuffer.getChannelData(0));
+      const rightCopy = audioBuffer.numberOfChannels > 1
+        ? new Float32Array(audioBuffer.getChannelData(1))
+        : new Float32Array(leftCopy);
+
+      worker.onmessage = (event) => {
+        const msg = event.data;
+        if (!msg || msg.jobId !== this._stemJobId) return;
+        if (msg.type === 'done' && msg.stems && this.worklet) {
+          const s = msg.stems;
+          const transfers = [
+            s.drumsL.buffer,
+            s.drumsR.buffer,
+            s.bassL.buffer,
+            s.bassR.buffer,
+            s.vocalsL.buffer,
+            s.vocalsR.buffer,
+            s.otherL.buffer,
+            s.otherR.buffer,
+          ];
+          this.worklet.port.postMessage(
+            {
+              type: 'setSeparatedStems',
+              drumsL: s.drumsL.buffer,
+              drumsR: s.drumsR.buffer,
+              bassL: s.bassL.buffer,
+              bassR: s.bassR.buffer,
+              vocalsL: s.vocalsL.buffer,
+              vocalsR: s.vocalsR.buffer,
+              otherL: s.otherL.buffer,
+              otherR: s.otherR.buffer,
+            },
+            transfers
+          );
+        }
+        try { worker.terminate(); } catch {}
+        if (this._stemWorker === worker) this._stemWorker = null;
+      };
+
+      worker.onerror = () => {
+        try { worker.terminate(); } catch {}
+        if (this._stemWorker === worker) this._stemWorker = null;
+      };
+
+      worker.postMessage(
+        {
+          type: 'separate',
+          jobId,
+          left: leftCopy.buffer,
+          right: rightCopy.buffer,
+          sampleRate: audioBuffer.sampleRate,
+        },
+        [leftCopy.buffer, rightCopy.buffer]
+      );
+    } catch {
+      // Fallback transparently to real-time StemIsolator if Worker isn't available
+    }
+  }
+
   getOutputLatencySec() {
     if (!this.ctx) return 0;
     const base = Number.isFinite(this.ctx.baseLatency) ? this.ctx.baseLatency : 0;
     const out = Number.isFinite(this.ctx.outputLatency) && this.ctx.outputLatency > 0 ? this.ctx.outputLatency : 0.025;
     const hasStemMute = this.stemMutes.drums || this.stemMutes.other || this.stemMutes.bass || this.stemMutes.vocals;
-    const stemDelay = hasStemMute && this.sampleRate > 0 ? (2560 / this.sampleRate) : 0;
+    const stemDelay = hasStemMute && !this.hasPrecomputedStems && this.sampleRate > 0 ? (2560 / this.sampleRate) : 0;
     return Math.min(0.32, base + out + stemDelay);
   }
 

@@ -1,31 +1,166 @@
 /**
- * WSOLA (Waveform Similarity Overlap-Add) + Cubic Hermite Pitch Resampler.
+ * Studio-Grade Stereo Phase-Locked Vocoder + Pre-Echo-Free Transient Engine +
+ * 16-Tap Polyphase Kaiser-Sinc Resampler.
  *
- * Designed to run inside an AudioWorkletProcessor as well as in Node tests.
- * Provides independent, high-quality musical time-stretching (tempo) and
- * pitch shifting (transposition in semitones + cents), plus sample-accurate
- * loop wrapping with anti-click crossfading.
+ * Replaces time-domain WSOLA & 4-pt Hermite with:
+ *   1. 4096-pt (8x overlap / 512-sample hop @ sqrt-Hann COLA) packed stereo STFT
+ *      phase vocoder with exact dual-offset (`D = 256`) instantaneous frequency estimation.
+ *   2. Multi-peak Stereo Identity Phase Locking (Laroche-Dolson IPL) + bin-crossing peak
+ *      propagation: rotates both L & R channels by the exact shared coherent phasor so
+ *      dissonant chords, guitars, vocals, and stereo imaging stay locked even at 0.25x & +-12st.
+ *   3. Adaptive Transient Pre-Echo Suppression & Broadband Phase-Lock Reset with
+ *      source-time cooldown (prevents drum stuttering & smearing at 25% speed).
+ *   4. Zero-alias FFT spectral lowpass for upward transpositions + 16-tap Kaiser-windowed
+ *      Sinc polyphase resampler (`beta = 7.5`, <-80 dB stopband).
  */
 
-const RING_SIZE = 16384; // Must be power of 2
+const RING_SIZE = 32768; // Must be power of 2
 const RING_MASK = RING_SIZE - 1;
+
+const PV_FFT = 4096;
+const PV_BINS = PV_FFT / 2 + 1; // 2049
+const PV_HALF = PV_FFT / 2; // 2048
+const PV_HOP = 512; // 8x overlap with sqrt-Hann (exact COLA sum = 4.0 -> * 0.25)
+const PV_REF_DELTA = 256; // Exact integer sample offset for phase derivative
+const PV_PRIMES = 7; // 7 hops pre-roll = 3.5 hops lookahead -> 0-sample center alignment
+const PV_CENTER_SHIFT = 1792; // 3.5 * PV_HOP
+const TWO_PI = 2 * Math.PI;
+
+// Precomputed 4096-pt FFT tables + symmetric sqrt-Hann window
+function buildFftTables(n) {
+  const bits = Math.round(Math.log2(n));
+  const bitRev = new Uint16Array(n);
+  const cos = new Float32Array(n / 2);
+  const sin = new Float32Array(n / 2);
+  const win = new Float32Array(n);
+  const omegaBin = new Float32Array(n / 2 + 1);
+
+  for (let i = 0; i < n; i++) {
+    let x = i;
+    let r = 0;
+    for (let b = 0; b < bits; b++) {
+      r = (r << 1) | (x & 1);
+      x >>>= 1;
+    }
+    bitRev[i] = r;
+  }
+  for (let i = 0; i < n / 2; i++) {
+    const a = (-TWO_PI * i) / n;
+    cos[i] = Math.cos(a);
+    sin[i] = Math.sin(a);
+  }
+  for (let i = 0; i < n; i++) {
+    win[i] = Math.sqrt(0.5 * (1 - Math.cos((TWO_PI * i) / n)));
+  }
+  for (let k = 0; k <= n / 2; k++) {
+    omegaBin[k] = (TWO_PI * k) / n;
+  }
+  return { n, bitRev, cos, sin, win, omegaBin };
+}
+
+const PV_TBL = buildFftTables(PV_FFT);
+
+function fftInPlace(re, im, tbl, inverse) {
+  const { n, bitRev, cos, sin } = tbl;
+  for (let i = 0; i < n; i++) {
+    const j = bitRev[i];
+    if (j > i) {
+      const tr = re[i]; re[i] = re[j]; re[j] = tr;
+      const ti = im[i]; im[i] = im[j]; im[j] = ti;
+    }
+  }
+  for (let size = 2; size <= n; size <<= 1) {
+    const half = size >>> 1;
+    const step = n / size;
+    for (let i = 0; i < n; i += size) {
+      let idx = 0;
+      for (let j = 0; j < half; j++) {
+        const wr = cos[idx];
+        const wi = inverse ? -sin[idx] : sin[idx];
+        idx += step;
+        const a = i + j;
+        const b = a + half;
+        const br = re[b];
+        const bi = im[b];
+        const tr = wr * br - wi * bi;
+        const ti = wr * bi + wi * br;
+        re[b] = re[a] - tr;
+        im[b] = im[a] - ti;
+        re[a] += tr;
+        im[a] += ti;
+      }
+    }
+  }
+  if (inverse) {
+    const invN = 1 / n;
+    for (let i = 0; i < n; i++) {
+      re[i] *= invN;
+      im[i] *= invN;
+    }
+  }
+}
+
+function wrapPi(x) {
+  let y = x - Math.round(x / TWO_PI) * TWO_PI;
+  if (y > Math.PI) y -= TWO_PI;
+  else if (y < -Math.PI) y += TWO_PI;
+  return y;
+}
+
+// Precomputed 16-tap Kaiser-windowed Sinc table (256 fractional phases, beta = 7.5)
+const SINC_TAPS = 16;
+const SINC_HALF = SINC_TAPS / 2; // 8 (indices -7..+8 around floor(pos))
+const SINC_PHASES = 256;
+
+function besselI0(x) {
+  let sum = 1.0;
+  let term = 1.0;
+  const xHalf = x * 0.5;
+  for (let k = 1; k <= 20; k++) {
+    const f = xHalf / k;
+    term *= f * f;
+    sum += term;
+    if (term < 1e-12 * sum) break;
+  }
+  return sum;
+}
+
+function buildSincTable() {
+  const beta = 7.5;
+  const invI0 = 1 / besselI0(beta);
+  const tbl = new Float32Array(SINC_PHASES * SINC_TAPS);
+  for (let p = 0; p < SINC_PHASES; p++) {
+    const frac = p / SINC_PHASES;
+    const off = p * SINC_TAPS;
+    let sum = 0;
+    for (let j = 0; j < SINC_TAPS; j++) {
+      const n = j - (SINC_HALF - 1) - frac; // ranges roughly -7..+8
+      const norm = n / SINC_HALF;
+      const arg = 1 - norm * norm;
+      const win = arg > 0 ? besselI0(beta * Math.sqrt(arg)) * invI0 : 0;
+      const sinc = Math.abs(n) < 1e-7 ? 1.0 : Math.sin(Math.PI * n) / (Math.PI * n);
+      const val = sinc * win;
+      tbl[off + j] = val;
+      sum += val;
+    }
+    const invSum = 1 / (sum || 1);
+    for (let j = 0; j < SINC_TAPS; j++) {
+      tbl[off + j] *= invSum;
+    }
+  }
+  return tbl;
+}
+
+const SINC_TABLE = buildSincTable();
 
 export class WsolaPitchEngine {
   /**
    * @param {object} [opts]
-   * @param {number} [opts.windowSize=2560] WSOLA synthesis window length (must be even)
-   * @param {number} [opts.searchRadius=640] Cross-correlation search tolerance (+/- samples)
+   * @param {number} [opts.windowSize=4096] Phase vocoder synthesis/analysis frame size
    */
   constructor(opts = {}) {
-    this.windowSize = opts.windowSize ?? 2560;
-    this.hopS = this.windowSize >> 1; // 50% overlap for exact Hann COLA
-    this.searchRadius = opts.searchRadius ?? 640;
-
-    // Precompute exact COLA Hann window
-    this.hann = new Float32Array(this.windowSize);
-    for (let i = 0; i < this.windowSize; i++) {
-      this.hann[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / this.windowSize));
-    }
+    this.windowSize = opts.windowSize ?? PV_FFT;
+    this.hopS = PV_HOP;
 
     // Source buffers
     this.left = new Float32Array(0);
@@ -48,24 +183,78 @@ export class WsolaPitchEngine {
     // Stereo monitoring mode: 'stereo' | 'mono' | 'left' | 'right' | 'side'
     this.channelMode = 'stereo';
 
+    // Precomputed zero-latency 4-stem buffers (drums, bass, vocals, other)
+    this.stems = null;
+    this.hasPrecomputedStems = false;
+    this.stemMutes = { drums: false, other: false, bass: false, vocals: false };
+    this.anyStemMute = false;
+
     // Internal playback state
     this.bypass = true;
-    this.directPos = 0; // Floating sample index used in bypass mode
-    this.nominalPos = 0; // Floating sample index used by WSOLA analysis
-    this.prevBestPos = 0;
+    this.directPos = 0;
+    this.nominalPos = 0; // Source sample position corresponding to next emitted PV block start
     this.inLoopActive = false;
 
-    // WSOLA overlap tail buffers
-    this.overlapL = new Float32Array(this.hopS);
-    this.overlapR = new Float32Array(this.hopS);
-    this.wsolaPrimed = false;
+    // Phase-Vocoder OLA & State Buffers (zero allocation during process)
+    this.olaL = new Float32Array(PV_FFT);
+    this.olaR = new Float32Array(PV_FFT);
+    this.pvPrimed = false;
+    this.pvSubPos = 0;
 
-    // Ring buffer holding time-stretched intermediate audio for the resampler
+    // Working STFT buffers
+    this.reCurr = new Float32Array(PV_FFT);
+    this.imCurr = new Float32Array(PV_FFT);
+    this.rePrev = new Float32Array(PV_FFT);
+    this.imPrev = new Float32Array(PV_FFT);
+
+    this.cLr = new Float32Array(PV_BINS);
+    this.cLi = new Float32Array(PV_BINS);
+    this.cRr = new Float32Array(PV_BINS);
+    this.cRi = new Float32Array(PV_BINS);
+
+    this.pLr = new Float32Array(PV_BINS);
+    this.pLi = new Float32Array(PV_BINS);
+    this.pRr = new Float32Array(PV_BINS);
+    this.pRi = new Float32Array(PV_BINS);
+
+    // Cache of last analyzed frame to halve FFT work when pos0 - PV_REF_DELTA === cachedPos0
+    this.cachedPos0 = -999999999;
+    this.cacheValid = false;
+    this.cachedLr = new Float32Array(PV_BINS);
+    this.cachedLi = new Float32Array(PV_BINS);
+    this.cachedRr = new Float32Array(PV_BINS);
+    this.cachedRi = new Float32Array(PV_BINS);
+
+    // Phase vocoder per-bin tracking & IPL rigid regions
+    this.mag = new Float32Array(PV_BINS);
+    this.smoothMag = new Float32Array(PV_BINS);
+    this.refAngle = new Float32Array(PV_BINS);
+    this.omegaTrue = new Float32Array(PV_BINS);
+    this.synthPhase = new Float32Array(PV_BINS);
+    this.prevSynthPhase = new Float32Array(PV_BINS);
+    this.prevPeakFlags = new Uint8Array(PV_BINS);
+    this.peakIndices = new Int32Array(PV_BINS);
+    this.peakCount = 0;
+    this.binRotR = new Float32Array(PV_BINS);
+    this.binRotI = new Float32Array(PV_BINS);
+    this.pvPhaseInit = false;
+
+    // Precompute crisp 1024-pt transient core window for anti-smear transient reconstruction
+    this.transientWin = new Float32Array(1024);
+    for (let n = 0; n < 1024; n++) {
+      this.transientWin[n] = 0.5 * (1 - Math.cos((TWO_PI * n) / 1024));
+    }
+
+    // Transient & Pre-echo protection state
+    this.subEnergy = new Float32Array(8);
+    this.transientCooldown = 0;
+    this.pendingResetActive = false;
+
+    // Ring buffer holding time-stretched intermediate audio for the Sinc resampler
     this.ringL = new Float32Array(RING_SIZE);
     this.ringR = new Float32Array(RING_SIZE);
     this.ringWriteIdx = 0;
-    this.ringReadPos = 0; // Fractional index relative to monotonic stream counter
-    this.ringReadBase = 0; // Monotonic integer samples consumed/base
+    this.ringReadPos = 0;
     this.ringTotalWritten = 0;
 
     // Smooth gain ramp to prevent clicks on play/pause/seek/wrap
@@ -92,9 +281,40 @@ export class WsolaPitchEngine {
     this.right = right || this.left;
     this.totalSamples = this.left.length;
     this.sampleRate = sampleRate || 44100;
+    this.stems = null;
+    this.hasPrecomputedStems = false;
+    this.cacheValid = false;
     this.loopStart = 0;
     this.loopEnd = this.totalSamples;
     this.seek(0);
+  }
+
+  setSeparatedStems(stems) {
+    if (!stems || !stems.drumsL || stems.drumsL.length !== this.totalSamples) {
+      this.stems = null;
+      this.hasPrecomputedStems = false;
+      this.cacheValid = false;
+      return;
+    }
+    this.stems = stems;
+    this.hasPrecomputedStems = true;
+    this.cacheValid = false;
+    this._resetPvBuffers();
+    this._triggerFade(160);
+  }
+
+  setStemMutes(mutes) {
+    if (!mutes || typeof mutes !== 'object') return;
+    this.stemMutes.drums = Boolean(mutes.drums);
+    this.stemMutes.other = Boolean(mutes.other);
+    this.stemMutes.bass = Boolean(mutes.bass);
+    this.stemMutes.vocals = Boolean(mutes.vocals);
+    this.anyStemMute =
+      this.stemMutes.drums || this.stemMutes.other || this.stemMutes.bass || this.stemMutes.vocals;
+    this.cacheValid = false;
+    if (this.hasPrecomputedStems) {
+      this._triggerFade(128);
+    }
   }
 
   setTempo(tempo) {
@@ -134,6 +354,7 @@ export class WsolaPitchEngine {
     }
     const pos = this.getPositionSamples();
     this.inLoopActive = this.loopEnabled && pos >= this.loopStart && pos < this.loopEnd;
+    this.cacheValid = false;
   }
 
   setPlaying(playing) {
@@ -152,9 +373,9 @@ export class WsolaPitchEngine {
     const clamped = Math.max(0, Math.min(Math.max(0, this.totalSamples - 1), Number(samplePos) || 0));
     this.directPos = clamped;
     this.nominalPos = clamped;
-    this.prevBestPos = Math.round(clamped) - this.hopS;
     this.inLoopActive = this.loopEnabled && clamped >= this.loopStart && clamped < this.loopEnd;
-    this._resetWsolaBuffers();
+    this.cacheValid = false;
+    this._resetPvBuffers();
     this._triggerFade(160);
   }
 
@@ -166,9 +387,9 @@ export class WsolaPitchEngine {
     if (this.bypass) {
       return Math.max(0, Math.min(this.totalSamples, this.directPos));
     }
-    const bufferedWsolaSamples = Math.max(0, this.ringTotalWritten - this.ringReadPos);
+    const bufferedStretched = Math.max(0, this.ringTotalWritten - this.ringReadPos);
     const stretchRatio = this.tempo / this.pitchFactor;
-    let heard = this.nominalPos - bufferedWsolaSamples * stretchRatio;
+    let heard = this.nominalPos - bufferedStretched * stretchRatio;
     if (this.inLoopActive && this.loopEnabled && this.loopEnd > this.loopStart) {
       const loopLen = this.loopEnd - this.loopStart;
       while (heard < this.loopStart) heard += loopLen;
@@ -184,16 +405,19 @@ export class WsolaPitchEngine {
       this.bypass = shouldBypass;
       this.directPos = currentPos;
       this.nominalPos = currentPos;
-      this.prevBestPos = Math.round(currentPos) - this.hopS;
-      this._resetWsolaBuffers();
+      this._resetPvBuffers();
       this._triggerFade(160);
     }
   }
 
-  _resetWsolaBuffers() {
-    this.overlapL.fill(0);
-    this.overlapR.fill(0);
-    this.wsolaPrimed = false;
+  _resetPvBuffers() {
+    this.olaL.fill(0);
+    this.olaR.fill(0);
+    this.pvPrimed = false;
+    this.pvPhaseInit = false;
+    this.smoothMag.fill(0);
+    this.prevPeakFlags.fill(0);
+    this.transientCooldown = 0;
     this.ringWriteIdx = 0;
     this.ringReadPos = 0;
     this.ringTotalWritten = 0;
@@ -206,10 +430,25 @@ export class WsolaPitchEngine {
     this.fadeSamplesRemaining = samples;
   }
 
+  _sampleDirect(isRight, i) {
+    if (!this.hasPrecomputedStems || !this.stems || !this.anyStemMute) {
+      return (isRight ? this.right : this.left)[i];
+    }
+    const s = this.stems;
+    const gD = this.stemMutes.drums ? 0 : 1;
+    const gB = this.stemMutes.bass ? 0 : 1;
+    const gV = this.stemMutes.vocals ? 0 : 1;
+    const gO = this.stemMutes.other ? 0 : 1;
+    if (isRight) {
+      return s.drumsR[i] * gD + s.bassR[i] * gB + s.vocalsR[i] * gV + s.otherR[i] * gO;
+    }
+    return s.drumsL[i] * gD + s.bassL[i] * gB + s.vocalsL[i] * gV + s.otherL[i] * gO;
+  }
+
   /**
-   * Read a single sample from source buffer, respecting active loop wrap.
+   * Read a single sample from source buffer (or precomputed stem mix), respecting active loop wrap.
    */
-  _readSource(ch, idx) {
+  _readSource(chOrIsRight, idx) {
     if (this.totalSamples === 0) return 0;
     let i = idx;
     if (this.inLoopActive && this.loopEnabled && this.loopEnd - this.loopStart > 64) {
@@ -221,125 +460,429 @@ export class WsolaPitchEngine {
       }
     }
     if (i < 0 || i >= this.totalSamples) return 0;
-    return ch[i];
-  }
-
-  _readMonoSource(idx) {
-    return 0.5 * (this._readSource(this.left, idx) + this._readSource(this.right, idx));
+    const isRight = chOrIsRight === true;
+    return this._sampleDirect(isRight, i);
   }
 
   /**
-   * Two-stage coarse-to-fine normalized cross-correlation to find the most
-   * phase-coherent analysis frame near `nominalCenter`.
+   * Analyze a centered 4096-pt stereo window around `centerPos` into packed L/R bin arrays.
+   * When `suppressFuturePreEcho` is true, measures sub-block energy and gently guards sharp
+   * incoming hits on the far right edge so they do not bleed early as pre-echo.
    */
-  _findBestMatch(nominalCenter, naturalNext) {
-    const hop = this.hopS;
-    const radius = this.searchRadius;
-    const startOffset = -radius;
-    const endOffset = radius;
+  _analyzeStereoFrame(centerPos, outLr, outLi, outRr, outRi, checkTransient) {
+    const start = centerPos - PV_HALF;
+    const { win } = PV_TBL;
+    const re = this.reCurr;
+    const im = this.imCurr;
 
-    // Precompute energy of reference template at naturalNext
-    let refEnergy = 0;
-    for (let i = 0; i < hop; i += 4) {
-      const v = this._readMonoSource(naturalNext + i);
-      refEnergy += v * v;
-    }
-    if (refEnergy < 1e-8) {
-      return nominalCenter;
+    if (checkTransient) {
+      this.subEnergy.fill(0);
     }
 
-    // Stage 1: Coarse search (stride 4 in offset and sample index)
-    let bestCoarseOffset = 0;
-    let bestCoarseScore = -Infinity;
-
-    for (let off = startOffset; off <= endOffset; off += 4) {
-      const cand = nominalCenter + off;
-      let dot = 0;
-      let candEnergy = 0;
-      for (let i = 0; i < hop; i += 4) {
-        const a = this._readMonoSource(naturalNext + i);
-        const b = this._readMonoSource(cand + i);
-        dot += a * b;
-        candEnergy += b * b;
+    for (let n = 0; n < PV_FFT; n++) {
+      const si = start + n;
+      const sL = this._readSource(false, si);
+      const sR = this._readSource(true, si);
+      if (checkTransient) {
+        this.subEnergy[n >>> 9] += sL * sL + sR * sR;
       }
-      const score = dot / (Math.sqrt(candEnergy) + 1e-6);
-      if (score > bestCoarseScore) {
-        bestCoarseScore = score;
-        bestCoarseOffset = off;
+      const w = win[n];
+      re[n] = sL * w;
+      im[n] = sR * w;
+    }
+
+    // Detect pre-echo vs centered onset vs post-echo when requested
+    let isCenteredTransient = false;
+    if (checkTransient) {
+      const ePast = (this.subEnergy[1] + this.subEnergy[2]) * 0.5;
+      const eCenter = (this.subEnergy[3] + this.subEnergy[4]) * 0.5;
+      const eRight1 = this.subEnergy[5];
+      const eRightEdge = (this.subEnergy[6] + this.subEnergy[7]) * 0.5;
+      const eLeftEdge = (this.subEnergy[0] + this.subEnergy[1]) * 0.5;
+
+      // 1. Pre-echo guard: incoming hit in future right half while center is still quiet
+      const maxRight = Math.max(eRight1, eRightEdge);
+      if (maxRight > Math.max(0.015, eCenter * 3.2, ePast * 3.2)) {
+        const ratio = Math.sqrt(Math.max(eCenter, ePast, 1e-6) / (maxRight + 1e-9));
+        const guard = Math.max(0.08, Math.min(1.0, ratio * 1.15));
+        for (let n = 2560; n < PV_FFT; n++) {
+          const t = (n - 2560) / 1536;
+          const fade = 1 - t * (1 - guard);
+          re[n] *= fade;
+          im[n] *= fade;
+        }
+      }
+
+      // 2. Post-echo guard: already-passed transient sitting in left edge after cooldown fired
+      if (this.transientCooldown > 0 && eLeftEdge > Math.max(0.015, eCenter * 2.8)) {
+        const ratio = Math.sqrt(Math.max(eCenter, 1e-6) / (eLeftEdge + 1e-9));
+        const guard = Math.max(0.10, Math.min(1.0, ratio * 1.15));
+        for (let n = 0; n < 1536; n++) {
+          const t = (1536 - n) / 1536;
+          const fade = 1 - t * (1 - guard);
+          re[n] *= fade;
+          im[n] *= fade;
+        }
+      }
+
+      // 3. True onset centered in [1536..2560]: mark for phase-lock reset if cooldown expired
+      if (
+        this.transientCooldown <= 0 &&
+        eCenter > Math.max(0.02, ePast * 2.8) &&
+        eCenter >= eRight1 * 0.80
+      ) {
+        isCenteredTransient = true;
       }
     }
 
-    // Stage 2: Fine search around best coarse peak (+/- 4 samples, stride 2)
-    let bestFineOffset = bestCoarseOffset;
-    let bestFineScore = -Infinity;
-    const fineMin = Math.max(startOffset, bestCoarseOffset - 4);
-    const fineMax = Math.min(endOffset, bestCoarseOffset + 4);
+    fftInPlace(re, im, PV_TBL, false);
 
-    for (let off = fineMin; off <= fineMax; off++) {
-      const cand = nominalCenter + off;
-      let dot = 0;
-      let candEnergy = 0;
-      for (let i = 0; i < hop; i += 2) {
-        const a = this._readMonoSource(naturalNext + i);
-        const b = this._readMonoSource(cand + i);
-        dot += a * b;
-        candEnergy += b * b;
-      }
-      const score = dot / (Math.sqrt(candEnergy) + 1e-6);
-      if (score > bestFineScore) {
-        bestFineScore = score;
-        bestFineOffset = off;
-      }
+    outLr[0] = re[0]; outLi[0] = 0;
+    outRr[0] = im[0]; outRi[0] = 0;
+    outLr[PV_HALF] = re[PV_HALF]; outLi[PV_HALF] = 0;
+    outRr[PV_HALF] = im[PV_HALF]; outRi[PV_HALF] = 0;
+
+    for (let k = 1; k < PV_HALF; k++) {
+      const mk = PV_FFT - k;
+      const zr = re[k];
+      const zi = im[k];
+      const znr = re[mk];
+      const zni = im[mk];
+
+      outLr[k] = 0.5 * (zr + znr);
+      outLi[k] = 0.5 * (zi - zni);
+      outRr[k] = 0.5 * (zi + zni);
+      outRi[k] = 0.5 * (znr - zr);
     }
 
-    return nominalCenter + bestFineOffset;
+    return isCenteredTransient;
   }
 
   /**
-   * Synthesize one hopS-length WSOLA frame into the intermediate ring buffer.
+   * Run one Phase-Vocoder synthesis frame centered at `centerSample` into `ola`,
+   * applying IPL peak phase locking & transient reset, and shift out `PV_HOP` samples.
    */
-  _synthesizeWsolaHop() {
-    const hop = this.hopS;
+  _processPvFrame(centerSample, emitToRing, stretchRatio) {
+    const pos0 = Math.round(centerSample);
+    const prevPos = pos0 - PV_REF_DELTA;
+
+    // Analyze current centered frame (with pre-echo guard + transient check)
+    const isTransientHit = this._analyzeStereoFrame(
+      pos0,
+      this.cLr,
+      this.cLi,
+      this.cRr,
+      this.cRi,
+      true
+    );
+
+    // Analyze reference frame `PV_REF_DELTA` samples earlier (reuse cache when pos0 - D === cachedPos0!)
+    if (this.cacheValid && this.cachedPos0 === prevPos) {
+      this.pLr.set(this.cachedLr);
+      this.pLi.set(this.cachedLi);
+      this.pRr.set(this.cachedRr);
+      this.pRi.set(this.cachedRi);
+    } else {
+      this._analyzeStereoFrame(prevPos, this.pLr, this.pLi, this.pRr, this.pRi, false);
+    }
+
+    // Update cache with current untouched frame
+    this.cachedPos0 = pos0;
+    this.cacheValid = true;
+    this.cachedLr.set(this.cLr);
+    this.cachedLi.set(this.cLi);
+    this.cachedRr.set(this.cRr);
+    this.cachedRi.set(this.cRi);
+
+    const { omegaBin } = PV_TBL;
+    const invDelta = 1 / PV_REF_DELTA;
+    let fluxSum = 0;
+    let magSum = 0;
+
+    // 1. Compute combined stereo magnitude, coherent reference phase, and exact omega_true
+    for (let k = 0; k < PV_BINS; k++) {
+      const lr = this.cLr[k], li = this.cLi[k];
+      const rr = this.cRr[k], ri = this.cRi[k];
+      const plr = this.pLr[k], pli = this.pLi[k];
+      const prr = this.pRr[k], pri = this.pRi[k];
+
+      const powL = lr * lr + li * li;
+      const powR = rr * rr + ri * ri;
+      const m = Math.sqrt(0.5 * (powL + powR));
+      this.mag[k] = m;
+
+      if (k > 25) {
+        const sm = this.smoothMag[k];
+        if (m > sm * 1.4) fluxSum += m - sm;
+        magSum += m;
+        this.smoothMag[k] = sm + (m - sm) * 0.25;
+      } else {
+        this.smoothMag[k] = m;
+      }
+
+      // Coherent dominant stereo phasor for joint L/R phase advance (preserves stereo width!)
+      const midR = lr + rr;
+      const midI = li + ri;
+      const pMid = midR * midR + midI * midI;
+      let refR, refI, prevR, prevI;
+      if (pMid >= (powL + powR) * 0.45) {
+        refR = midR; refI = midI;
+        prevR = plr + prr; prevI = pli + pri;
+      } else if (powL >= powR) {
+        refR = lr; refI = li;
+        prevR = plr; prevI = pli;
+      } else {
+        refR = rr; refI = ri;
+        prevR = prr; prevI = pri;
+      }
+
+      this.refAngle[k] = Math.atan2(refI, refR);
+
+      // Exact unwrapped cross-conjugate phase increment over `PV_REF_DELTA` samples
+      const crossR = refR * prevR + refI * prevI;
+      const crossI = refI * prevR - refR * prevI;
+      const dPhiRaw = Math.atan2(crossI, crossR);
+      const omegaNom = omegaBin[k];
+      const dev = wrapPi(dPhiRaw - omegaNom * PV_REF_DELTA);
+      this.omegaTrue[k] = omegaNom + dev * invDelta;
+    }
+
+    const specTransient = magSum > 1e-4 && fluxSum / (magSum + 1e-9) > 0.42;
+    const doPhaseReset =
+      !this.pvPhaseInit || (this.transientCooldown <= 0 && (isTransientHit || specTransient));
+
+    if (doPhaseReset) {
+      for (let k = 0; k < PV_BINS; k++) {
+        this.synthPhase[k] = this.refAngle[k];
+        this.prevSynthPhase[k] = this.refAngle[k];
+      }
+      this.pvPhaseInit = true;
+      if (this.pvPrimed && (isTransientHit || specTransient)) {
+        // Prevent re-resetting during the same hit at slow 0.25x playback!
+        const srcStep = Math.max(1, PV_HOP * stretchRatio);
+        this.transientCooldown = Math.max(3, Math.ceil((0.032 * this.sampleRate) / srcStep));
+      }
+    } else {
+      if (this.transientCooldown > 0) this.transientCooldown--;
+
+      // 2. Multi-Peak Identity Phase Locking (Laroche-Dolson IPL)
+      let pCount = 0;
+      for (let k = 1; k < PV_BINS - 1; k++) {
+        const m = this.mag[k];
+        if (m > 1e-8 && m >= this.mag[k - 1] && m > this.mag[k + 1]) {
+          this.peakIndices[pCount++] = k;
+        }
+      }
+      if (pCount === 0) {
+        this.peakIndices[pCount++] = 1;
+      }
+      this.peakCount = pCount;
+
+      // Advance synthesis phase ONLY at spectral peaks (with +-2 bin pitch-tracking lookup)
+      for (let i = 0; i < pCount; i++) {
+        const p = this.peakIndices[i];
+        let srcPhaseIdx = p;
+        if (!this.prevPeakFlags[p]) {
+          // Track bin-crossing vibrato/bends from adjacent previous peak
+          let bestPrevMag = -1;
+          const lo = p > 2 ? p - 2 : 0;
+          const hi = p + 2 < PV_BINS ? p + 2 : PV_BINS - 1;
+          for (let q = lo; q <= hi; q++) {
+            if (this.prevPeakFlags[q] && this.smoothMag[q] > bestPrevMag) {
+              bestPrevMag = this.smoothMag[q];
+              srcPhaseIdx = q;
+            }
+          }
+        }
+        const adv = this.omegaTrue[p] * PV_HOP;
+        const nextTheta = wrapPi(this.prevSynthPhase[srcPhaseIdx] + adv);
+        this.synthPhase[p] = nextTheta;
+
+        const rot = nextTheta - this.refAngle[p];
+        this.binRotR[p] = Math.cos(rot);
+        this.binRotI[p] = Math.sin(rot);
+      }
+
+      // Assign rigid region boundaries at spectral valleys between adjacent peaks
+      this.prevPeakFlags.fill(0);
+      let startBin = 0;
+      for (let i = 0; i < pCount; i++) {
+        const p = this.peakIndices[i];
+        this.prevPeakFlags[p] = 1;
+        let endBin = PV_BINS - 1;
+        if (i < pCount - 1) {
+          const pNext = this.peakIndices[i + 1];
+          // Find minimum-magnitude spectral valley between p and pNext
+          let valley = (p + pNext) >>> 1;
+          let minVal = this.mag[valley];
+          for (let b = p + 1; b < pNext; b++) {
+            if (this.mag[b] < minVal) {
+              minVal = this.mag[b];
+              valley = b;
+            }
+          }
+          endBin = valley;
+        }
+        const rotR = this.binRotR[p];
+        const rotI = this.binRotI[p];
+        const pPhase = this.synthPhase[p];
+        const pRef = this.refAngle[p];
+
+        for (let b = startBin; b <= endBin; b++) {
+          this.binRotR[b] = rotR;
+          this.binRotI[b] = rotI;
+          // Propagate locked bin phase smoothly for next hop's vibrato tracking
+          this.synthPhase[b] = wrapPi(this.refAngle[b] + pPhase - pRef);
+        }
+        startBin = endBin + 1;
+      }
+
+      this.prevSynthPhase.set(this.synthPhase);
+
+      // 3. Rotate BOTH Left and Right complex spectra by the EXACT SAME rigid-region phasor
+      // Zero-alias brickwall rolloff if pitching UP (`pitchFactor > 1.0`)
+      const maxOutBin = this.pitchFactor > 1.005 ? PV_HALF / this.pitchFactor : PV_BINS;
+      const rollStart = maxOutBin * 0.90;
+      const rollSpan = Math.max(1, maxOutBin * 0.08);
+
+      for (let k = 1; k < PV_HALF; k++) {
+        let lpGain = 1.0;
+        if (k >= rollStart) {
+          if (k >= maxOutBin * 0.98) lpGain = 0;
+          else {
+            const u = (k - rollStart) / rollSpan;
+            lpGain = 0.5 * (1 + Math.cos(Math.PI * Math.min(1, u)));
+          }
+        }
+        const rotR = this.binRotR[k] * lpGain;
+        const rotI = this.binRotI[k] * lpGain;
+
+        const lr = this.cLr[k], li = this.cLi[k];
+        const rr = this.cRr[k], ri = this.cRi[k];
+
+        const oLr = lr * rotR - li * rotI;
+        const oLi = lr * rotI + li * rotR;
+        const oRr = rr * rotR - ri * rotI;
+        const oRi = rr * rotI + ri * rotR;
+
+        this.reCurr[k] = oLr - oRi;
+        this.imCurr[k] = oLi + oRr;
+        const mk = PV_FFT - k;
+        this.reCurr[mk] = oLr + oRi;
+        this.imCurr[mk] = oRr - oLi;
+      }
+      // Re-pack DC & Nyquist
+      this.reCurr[0] = this.cLr[0];
+      this.imCurr[0] = this.cRr[0];
+      if (this.pitchFactor > 1.02) {
+        this.reCurr[PV_HALF] = 0;
+        this.imCurr[PV_HALF] = 0;
+      } else {
+        this.reCurr[PV_HALF] = this.cLr[PV_HALF];
+        this.imCurr[PV_HALF] = this.cRr[PV_HALF];
+      }
+    }
+
+    // If phase-reset skipped the rotation loop above, apply lowpass rolloff for upward shifts cleanly
+    if (doPhaseReset) {
+      const maxOutBin = this.pitchFactor > 1.005 ? PV_HALF / this.pitchFactor : PV_BINS;
+      const rollStart = maxOutBin * 0.90;
+      const rollSpan = Math.max(1, maxOutBin * 0.08);
+      for (let k = 1; k < PV_HALF; k++) {
+        let lpGain = 1.0;
+        if (k >= rollStart) {
+          if (k >= maxOutBin * 0.98) lpGain = 0;
+          else {
+            const u = (k - rollStart) / rollSpan;
+            lpGain = 0.5 * (1 + Math.cos(Math.PI * Math.min(1, u)));
+          }
+        }
+        const oLr = this.cLr[k] * lpGain, oLi = this.cLi[k] * lpGain;
+        const oRr = this.cRr[k] * lpGain, oRi = this.cRi[k] * lpGain;
+        this.reCurr[k] = oLr - oRi;
+        this.imCurr[k] = oLi + oRr;
+        const mk = PV_FFT - k;
+        this.reCurr[mk] = oLr + oRi;
+        this.imCurr[mk] = oRr - oLi;
+      }
+      this.reCurr[0] = this.cLr[0];
+      this.imCurr[0] = this.cRr[0];
+      if (this.pitchFactor > 1.02) {
+        this.reCurr[PV_HALF] = 0;
+        this.imCurr[PV_HALF] = 0;
+      } else {
+        this.reCurr[PV_HALF] = this.cLr[PV_HALF];
+        this.imCurr[PV_HALF] = this.cRr[PV_HALF];
+      }
+    }
+
+    // 4. Inverse FFT + exact sqrt-Hann COLA synthesis (* 0.25 normalize for 8x overlap)
+    fftInPlace(this.reCurr, this.imCurr, PV_TBL, true);
+    const { win } = PV_TBL;
+    const norm = 0.25;
+    for (let n = 0; n < PV_FFT; n++) {
+      const w = win[n] * norm;
+      this.olaL[n] += this.reCurr[n] * w;
+      this.olaR[n] += this.imCurr[n] * w;
+    }
+
+    // Crisp transient punch compensation: when a brief broadband impulse fires once on
+    // slow stretches (stretchRatio < 0.85), short bursts receive fewer overlapping frames;
+    // reinforce only the centered 1024-sample Hann transient core in phase with `ola`.
+    if (doPhaseReset && this.pvPrimed && (isTransientHit || specTransient) && stretchRatio < 0.90) {
+      const ePast = (this.subEnergy[1] + this.subEnergy[2]) * 0.5;
+      const eCenter = (this.subEnergy[3] + this.subEnergy[4]) * 0.5;
+      if (eCenter > ePast * 2.5) {
+        const transBoost = Math.min(0.60, 0.55 * (1 - stretchRatio));
+        const tWin = this.transientWin;
+        for (let k = 0; k < 1024; k++) {
+          const n = 1536 + k;
+          const b = tWin[k] * transBoost;
+          this.olaL[n] += this.reCurr[n] * b;
+          this.olaR[n] += this.imCurr[n] * b;
+        }
+      }
+    }
+
+    // Emit leading `PV_HOP` samples to ring buffer when primed
+    if (emitToRing) {
+      for (let i = 0; i < PV_HOP; i++) {
+        const idx = (this.ringWriteIdx + i) & RING_MASK;
+        this.ringL[idx] = this.olaL[i];
+        this.ringR[idx] = this.olaR[i];
+      }
+      this.ringWriteIdx = (this.ringWriteIdx + PV_HOP) & RING_MASK;
+      this.ringTotalWritten += PV_HOP;
+    }
+
+    // Shift OLA tail left by `PV_HOP`
+    this.olaL.copyWithin(0, PV_HOP);
+    this.olaR.copyWithin(0, PV_HOP);
+    this.olaL.fill(0, PV_FFT - PV_HOP);
+    this.olaR.fill(0, PV_FFT - PV_HOP);
+  }
+
+  /**
+   * Synthesize one hop into the ring buffer, pre-rolling `PV_PRIMES = 7` frames on start/seek
+   * so output starts immediately at `nominalPos` with full 8x overlap and zero fade-in delay.
+   */
+  _synthesizePvHop() {
     const stretchRatio = this.tempo / this.pitchFactor;
-    const nominalCenter = Math.round(this.nominalPos);
 
-    let bestPos;
-    if (!this.wsolaPrimed) {
-      bestPos = nominalCenter;
-      // Prime overlap with [nominalCenter .. nominalCenter + hop) so the first
-      // synthesized hop reconstructs [nominalCenter .. nominalCenter + hop) at unity gain.
-      for (let i = 0; i < hop; i++) {
-        this.overlapL[i] = this._readSource(this.left, bestPos + i) * this.hann[hop + i];
-        this.overlapR[i] = this._readSource(this.right, bestPos + i) * this.hann[hop + i];
+    if (!this.pvPrimed) {
+      // Pre-roll 7 overlapping frames centered at (-3*hop .. +3*hop) * stretchRatio relative to nominalPos + 256*r
+      const startCenter = this.nominalPos + 256 * stretchRatio;
+      for (let p = 0; p < PV_PRIMES; p++) {
+        const c = startCenter + (p - 3) * PV_HOP * stretchRatio;
+        this._processPvFrame(c, false, stretchRatio);
       }
-      this.wsolaPrimed = true;
-      this.prevBestPos = bestPos - hop;
-      return;
+      this.pvPrimed = true;
     }
 
-    const naturalNext = this.prevBestPos + hop;
-    bestPos = this._findBestMatch(nominalCenter, naturalNext);
-
-    for (let i = 0; i < hop; i++) {
-      const wIn = this.hann[i];
-      const wOut = this.hann[hop + i];
-      const sL = this._readSource(this.left, bestPos + i);
-      const sR = this._readSource(this.right, bestPos + i);
-      const outL = this.overlapL[i] + sL * wIn;
-      const outR = this.overlapR[i] + sR * wIn;
-
-      const idx = (this.ringWriteIdx + i) & RING_MASK;
-      this.ringL[idx] = outL;
-      this.ringR[idx] = outR;
-
-      this.overlapL[i] = this._readSource(this.left, bestPos + hop + i) * wOut;
-      this.overlapR[i] = this._readSource(this.right, bestPos + hop + i) * wOut;
-    }
-
-    this.ringWriteIdx = (this.ringWriteIdx + hop) & RING_MASK;
-    this.ringTotalWritten += hop;
-    this.prevBestPos = bestPos;
-    this._advanceNominal(hop * stretchRatio);
+    // Emit frame centered at nominalPos + (3.5 * hop + 256) * stretchRatio -> exact middle of emitted [0..511] is nominalPos + 256*stretchRatio!
+    const centerSample = this.nominalPos + (PV_CENTER_SHIFT + 256) * stretchRatio;
+    this._processPvFrame(centerSample, true, stretchRatio);
+    this._advanceNominal(PV_HOP * stretchRatio);
   }
 
   _advanceNominal(delta) {
@@ -356,7 +899,6 @@ export class WsolaPitchEngine {
       if (this.inLoopActive && next >= this.loopEnd) {
         const loopLen = this.loopEnd - this.loopStart;
         next = this.loopStart + ((next - this.loopStart) % loopLen);
-        this.prevBestPos = Math.round(next) - this.hopS;
         if (this.onLoopWrap) this.onLoopWrap();
       }
     }
@@ -384,22 +926,22 @@ export class WsolaPitchEngine {
   }
 
   /**
-   * 4-point Cubic Hermite spline interpolation from ring buffer.
+   * 16-tap Kaiser-windowed Sinc interpolation from the ring buffer (256 fractional phases).
    */
-  _hermiteRing(ring, pos) {
-    const i1 = Math.floor(pos);
-    const frac = pos - i1;
-    const i0 = i1 > 0 ? i1 - 1 : 0;
-    const y0 = ring[i0 & RING_MASK];
-    const y1 = ring[i1 & RING_MASK];
-    const y2 = ring[(i1 + 1) & RING_MASK];
-    const y3 = ring[(i1 + 2) & RING_MASK];
+  _sincRing(ring, pos) {
+    const iCenter = Math.floor(pos);
+    const phase = Math.min(SINC_PHASES - 1, Math.floor((pos - iCenter) * SINC_PHASES));
+    const tblOff = phase * SINC_TAPS;
+    const minValid = this.ringTotalWritten > RING_SIZE ? this.ringTotalWritten - RING_SIZE : 0;
 
-    const c0 = y1;
-    const c1 = 0.5 * (y2 - y0);
-    const c2 = y0 - 2.5 * y1 + 2 * y2 - 0.5 * y3;
-    const c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
-    return ((c3 * frac + c2) * frac + c1) * frac + c0;
+    let acc = 0;
+    for (let j = 0; j < SINC_TAPS; j++) {
+      const idx = iCenter + j - (SINC_HALF - 1);
+      if (idx >= minValid) {
+        acc += ring[idx & RING_MASK] * SINC_TABLE[tblOff + j];
+      }
+    }
+    return acc;
   }
 
   /**
@@ -431,8 +973,8 @@ export class WsolaPitchEngine {
           if (this.onEnded) this.onEnded();
           return;
         }
-        rawL = this.left[idx];
-        rawR = this.right[idx];
+        rawL = this._sampleDirect(false, idx);
+        rawR = this._sampleDirect(true, idx);
 
         const prev = this.directPos;
         let next = prev + 1;
@@ -448,9 +990,9 @@ export class WsolaPitchEngine {
         }
         this.directPos = next;
       } else {
-        // Ensure ring buffer has enough lookahead for 4-point Hermite interpolation
-        while (this.ringTotalWritten - this.ringReadPos < 8) {
-          this._synthesizeWsolaHop();
+        // Maintain >= 16-tap lookahead in the ring buffer for Kaiser-Sinc interpolation
+        while (this.ringTotalWritten - this.ringReadPos < 16) {
+          this._synthesizePvHop();
         }
 
         const heard = this.getPositionSamples();
@@ -462,8 +1004,8 @@ export class WsolaPitchEngine {
           return;
         }
 
-        rawL = this._hermiteRing(this.ringL, this.ringReadPos);
-        rawR = this._hermiteRing(this.ringR, this.ringReadPos);
+        rawL = this._sincRing(this.ringL, this.ringReadPos);
+        rawR = this._sincRing(this.ringR, this.ringReadPos);
         this.ringReadPos += this.pitchFactor;
       }
 
